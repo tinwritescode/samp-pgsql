@@ -17,7 +17,7 @@ jobs:
       - name: Typecheck
         working-directory: daemon
         run: bun run typecheck
-      - name: Run unit and IPC tests
+      - name: Run unit, transaction, and C interop tests
         working-directory: daemon
         run: bun test
       - name: Compile standalone Linux daemon binary
@@ -46,5 +46,6 @@ jobs:
         run: |
           mkdir -p build-win32
           i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -shared \
-            -o build-win32/pgsql.dll shim/src/wire.c shim/src/plugin.c
+            -o build-win32/pgsql.dll \
+            shim/src/wire.c shim/src/stmt.c shim/src/result.c shim/src/plugin.c
           file build-win32/pgsql.dll

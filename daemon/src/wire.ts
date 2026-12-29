@@ -1,4 +1,10 @@
-import type { AsyncEvent, CallbackArg, OptionValue } from "./types.ts";
+import type {
+  AsyncEvent,
+  CallbackArg,
+  OptionValue,
+  QueryParam,
+  QueryResultBundle,
+} from "./types.ts";
 
 export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
@@ -17,49 +23,15 @@ export const Opcode = {
   SQLSTATE: 0x0b,
   STAT: 0x0c,
 
-  // Escaping & formatting
-  ESCAPE_STRING: 0x10,
-  ESCAPE_IDENTIFIER: 0x11,
-  FORMAT: 0x12,
+  // Parameterized query execution
+  EXEC: 0x20,
+  EXEC_ORDERED: 0x21,
+  EXEC_SYNC: 0x22,
 
-  // Queries
-  TQUERY: 0x20,
-  PQUERY: 0x21,
-  QUERY: 0x22,
-  TQUERY_FILE: 0x23,
-  QUERY_FILE: 0x24,
-
-  // Cache
-  CACHE_GET_ROW_COUNT: 0x30,
-  CACHE_GET_FIELD_COUNT: 0x31,
-  CACHE_GET_RESULT_COUNT: 0x32,
-  CACHE_GET_FIELD_NAME: 0x33,
-  CACHE_GET_FIELD_TYPE: 0x34,
-  CACHE_SET_RESULT: 0x35,
-  CACHE_GET_VALUE_INDEX: 0x36,
-  CACHE_GET_VALUE_INDEX_INT: 0x37,
-  CACHE_GET_VALUE_INDEX_FLOAT: 0x38,
-  CACHE_IS_VALUE_INDEX_NULL: 0x39,
-  CACHE_GET_VALUE_NAME: 0x3a,
-  CACHE_GET_VALUE_NAME_INT: 0x3b,
-  CACHE_GET_VALUE_NAME_FLOAT: 0x3c,
-  CACHE_IS_VALUE_NAME_NULL: 0x3d,
-  CACHE_SAVE: 0x3e,
-  CACHE_DELETE: 0x3f,
-  CACHE_SET_ACTIVE: 0x40,
-  CACHE_UNSET_ACTIVE: 0x41,
-  CACHE_IS_ANY_ACTIVE: 0x42,
-  CACHE_IS_VALID: 0x43,
-  CACHE_AFFECTED_ROWS: 0x44,
-  CACHE_INSERT_ID: 0x45,
-  CACHE_GET_EXEC_TIME: 0x46,
-  CACHE_GET_QUERY_STRING: 0x47,
-  CACHE_COMPLETE_CALLBACK: 0x48,
-
-  // Transactions (pinned PoolClient + Savepoints)
+  // Interactive pinned transactions + savepoints
   TX_BEGIN: 0x50,
-  TX_QUERY: 0x51,
-  TX_TQUERY: 0x52,
+  TX_EXEC_SYNC: 0x51,
+  TX_EXEC: 0x52,
   TX_COMMIT: 0x53,
   TX_ROLLBACK: 0x54,
   TX_IS_ACTIVE: 0x55,
@@ -76,19 +48,27 @@ export const Opcode = {
 
   // Responses
   RES_INT: 0x80,
-  RES_FLOAT: 0x81,
   RES_STRING: 0x82,
   RES_ERROR: 0x83,
+  RES_RESULT: 0x84,
 
   // Async server-push events (requestId = 0)
   EVT_CALLBACK: 0xe0,
-  EVT_QUERY_ERROR: 0xe1,
+  EVT_ERROR: 0xe1,
 } as const;
 
 export const ArgTag = {
   INT: 1,
   FLOAT: 2,
   STRING: 3,
+} as const;
+
+export const ParamTag = {
+  NULL: 0,
+  INT: 1,
+  FLOAT: 2,
+  BOOL: 3,
+  STRING: 4,
 } as const;
 
 export type WireRequest =
@@ -121,114 +101,30 @@ export type WireRequest =
   | { readonly kind: "sqlstate"; readonly handleId: number }
   | { readonly kind: "stat"; readonly handleId: number }
   | {
-      readonly kind: "escape_string";
-      readonly handleId: number;
-      readonly input: string;
-    }
-  | {
-      readonly kind: "escape_identifier";
-      readonly handleId: number;
-      readonly input: string;
-    }
-  | {
-      readonly kind: "format";
-      readonly handleId: number;
-      readonly template: string;
-      readonly args: readonly CallbackArg[];
-    }
-  | {
-      readonly kind: "tquery";
+      readonly kind: "exec";
       readonly handleId: number;
       readonly amxId: number;
-      readonly query: string;
+      readonly sql: string;
+      readonly params: readonly QueryParam[];
       readonly callback: string;
       readonly args: readonly CallbackArg[];
     }
   | {
-      readonly kind: "pquery";
+      readonly kind: "exec_ordered";
       readonly handleId: number;
       readonly amxId: number;
-      readonly query: string;
+      readonly queueKey: string;
+      readonly sql: string;
+      readonly params: readonly QueryParam[];
       readonly callback: string;
       readonly args: readonly CallbackArg[];
     }
   | {
-      readonly kind: "query";
+      readonly kind: "exec_sync";
       readonly handleId: number;
-      readonly query: string;
-      readonly useCache: boolean;
+      readonly sql: string;
+      readonly params: readonly QueryParam[];
     }
-  | {
-      readonly kind: "tquery_file";
-      readonly handleId: number;
-      readonly amxId: number;
-      readonly filePath: string;
-      readonly callback: string;
-      readonly args: readonly CallbackArg[];
-    }
-  | {
-      readonly kind: "query_file";
-      readonly handleId: number;
-      readonly filePath: string;
-      readonly useCache: boolean;
-    }
-  | { readonly kind: "cache_get_row_count" }
-  | { readonly kind: "cache_get_field_count" }
-  | { readonly kind: "cache_get_result_count" }
-  | { readonly kind: "cache_get_field_name"; readonly fieldIndex: number }
-  | { readonly kind: "cache_get_field_type"; readonly fieldIndex: number }
-  | { readonly kind: "cache_set_result"; readonly resultIndex: number }
-  | {
-      readonly kind: "cache_get_value_index";
-      readonly rowIdx: number;
-      readonly colIdx: number;
-    }
-  | {
-      readonly kind: "cache_get_value_index_int";
-      readonly rowIdx: number;
-      readonly colIdx: number;
-    }
-  | {
-      readonly kind: "cache_get_value_index_float";
-      readonly rowIdx: number;
-      readonly colIdx: number;
-    }
-  | {
-      readonly kind: "cache_is_value_index_null";
-      readonly rowIdx: number;
-      readonly colIdx: number;
-    }
-  | {
-      readonly kind: "cache_get_value_name";
-      readonly rowIdx: number;
-      readonly colName: string;
-    }
-  | {
-      readonly kind: "cache_get_value_name_int";
-      readonly rowIdx: number;
-      readonly colName: string;
-    }
-  | {
-      readonly kind: "cache_get_value_name_float";
-      readonly rowIdx: number;
-      readonly colName: string;
-    }
-  | {
-      readonly kind: "cache_is_value_name_null";
-      readonly rowIdx: number;
-      readonly colName: string;
-    }
-  | { readonly kind: "cache_save" }
-  | { readonly kind: "cache_delete"; readonly cacheId: number }
-  | { readonly kind: "cache_set_active"; readonly cacheId: number }
-  | { readonly kind: "cache_unset_active" }
-  | { readonly kind: "cache_is_any_active" }
-  | { readonly kind: "cache_is_valid"; readonly cacheId: number }
-  | { readonly kind: "cache_affected_rows" }
-  | { readonly kind: "cache_insert_id" }
-  | { readonly kind: "cache_get_exec_time"; readonly unit: number }
-  | { readonly kind: "cache_get_query_string" }
-  | { readonly kind: "cache_complete_callback"; readonly cacheId: number }
   | {
       readonly kind: "tx_begin";
       readonly handleId: number;
@@ -236,16 +132,17 @@ export type WireRequest =
       readonly readOnly: boolean;
     }
   | {
-      readonly kind: "tx_query";
+      readonly kind: "tx_exec_sync";
       readonly txId: number;
-      readonly query: string;
-      readonly useCache: boolean;
+      readonly sql: string;
+      readonly params: readonly QueryParam[];
     }
   | {
-      readonly kind: "tx_tquery";
+      readonly kind: "tx_exec";
       readonly txId: number;
       readonly amxId: number;
-      readonly query: string;
+      readonly sql: string;
+      readonly params: readonly QueryParam[];
       readonly callback: string;
       readonly args: readonly CallbackArg[];
     }
@@ -258,16 +155,8 @@ export type WireRequest =
     }
   | { readonly kind: "tx_rollback"; readonly txId: number }
   | { readonly kind: "tx_is_active"; readonly txId: number }
-  | {
-      readonly kind: "tx_savepoint";
-      readonly txId: number;
-      readonly name: string;
-    }
-  | {
-      readonly kind: "tx_rollback_to";
-      readonly txId: number;
-      readonly name: string;
-    }
+  | { readonly kind: "tx_savepoint"; readonly txId: number; readonly name: string }
+  | { readonly kind: "tx_rollback_to"; readonly txId: number; readonly name: string }
   | {
       readonly kind: "tx_release_savepoint";
       readonly txId: number;
@@ -283,7 +172,8 @@ export type WireRequest =
   | {
       readonly kind: "batch_add";
       readonly batchId: number;
-      readonly query: string;
+      readonly sql: string;
+      readonly params: readonly QueryParam[];
     }
   | {
       readonly kind: "batch_exec";
@@ -292,18 +182,14 @@ export type WireRequest =
       readonly callback: string;
       readonly args: readonly CallbackArg[];
     }
-  | {
-      readonly kind: "batch_exec_sync";
-      readonly batchId: number;
-      readonly useCache: boolean;
-    }
+  | { readonly kind: "batch_exec_sync"; readonly batchId: number }
   | { readonly kind: "batch_discard"; readonly batchId: number };
 
 export type WireResponse =
   | { readonly kind: "int"; readonly ok: boolean; readonly value: number }
-  | { readonly kind: "float"; readonly ok: boolean; readonly value: number }
   | { readonly kind: "string"; readonly ok: boolean; readonly value: string }
-  | { readonly kind: "error"; readonly code: number; readonly message: string };
+  | { readonly kind: "error"; readonly code: number; readonly message: string }
+  | { readonly kind: "result"; readonly bundle: QueryResultBundle };
 
 export class WireReader {
   private offset = 0;
@@ -359,9 +245,39 @@ export class WireReader {
       throw new Error(`string length ${len} exceeds limit`);
     }
     this.ensure(len);
-    const str = this.buf.subarray(this.offset, this.offset + len).toString("utf8");
+    const str = this.buf
+      .subarray(this.offset, this.offset + len)
+      .toString("utf8");
     this.offset += len;
     return str;
+  }
+
+  readParams(): QueryParam[] {
+    const count = this.readU16();
+    const params: QueryParam[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const tag = this.readU8();
+      switch (tag) {
+        case ParamTag.NULL:
+          params.push({ kind: "null" });
+          break;
+        case ParamTag.INT:
+          params.push({ kind: "int", value: this.readI32() });
+          break;
+        case ParamTag.FLOAT:
+          params.push({ kind: "float", value: this.readF32() });
+          break;
+        case ParamTag.BOOL:
+          params.push({ kind: "bool", value: this.readU8() !== 0 });
+          break;
+        case ParamTag.STRING:
+          params.push({ kind: "string", value: this.readString() });
+          break;
+        default:
+          throw new Error(`unknown query param tag: ${tag}`);
+      }
+    }
+    return params;
   }
 
   readArgs(): CallbackArg[] {
@@ -437,6 +353,34 @@ export class WireWriter {
     return this;
   }
 
+  writeParams(params: readonly QueryParam[]): this {
+    this.writeU16(params.length);
+    for (const p of params) {
+      switch (p.kind) {
+        case "null":
+          this.writeU8(ParamTag.NULL);
+          break;
+        case "int":
+          this.writeU8(ParamTag.INT).writeI32(p.value);
+          break;
+        case "float":
+          this.writeU8(ParamTag.FLOAT).writeF32(p.value);
+          break;
+        case "bool":
+          this.writeU8(ParamTag.BOOL).writeU8(p.value ? 1 : 0);
+          break;
+        case "string":
+          this.writeU8(ParamTag.STRING).writeString(p.value);
+          break;
+        default: {
+          const _exhaustive: never = p;
+          return _exhaustive;
+        }
+      }
+    }
+    return this;
+  }
+
   writeArgs(args: readonly CallbackArg[]): this {
     this.writeU16(args.length);
     for (const arg of args) {
@@ -453,6 +397,33 @@ export class WireWriter {
         default: {
           const _exhaustive: never = arg;
           return _exhaustive;
+        }
+      }
+    }
+    return this;
+  }
+
+  writeResultBundle(bundle: QueryResultBundle): this {
+    this.writeString(bundle.query);
+    this.writeU32(bundle.execTimeUs);
+    this.writeU16(bundle.results.length);
+    for (const rs of bundle.results) {
+      this.writeI32(rs.affectedRows);
+      this.writeI32(rs.insertId);
+      this.writeU16(rs.fields.length);
+      for (const f of rs.fields) {
+        this.writeString(f.name);
+        this.writeI32(f.fieldType);
+      }
+      this.writeU32(rs.rows.length);
+      for (const row of rs.rows) {
+        for (let col = 0; col < rs.fields.length; col += 1) {
+          const cell = row[col] ?? null;
+          if (cell === null) {
+            this.writeU8(1);
+          } else {
+            this.writeU8(0).writeString(cell);
+          }
         }
       }
     }
@@ -531,238 +502,52 @@ export function decodeRequestPayload(payload: Buffer): DecodedRequestFrame {
         request: { kind: "unprocessed_queries", handleId: r.readU32() },
       };
     case Opcode.ERRNO:
-      return {
-        requestId,
-        request: { kind: "errno", handleId: r.readU32() },
-      };
+      return { requestId, request: { kind: "errno", handleId: r.readU32() } };
     case Opcode.ERROR:
-      return {
-        requestId,
-        request: { kind: "error", handleId: r.readU32() },
-      };
+      return { requestId, request: { kind: "error", handleId: r.readU32() } };
     case Opcode.SQLSTATE:
       return {
         requestId,
         request: { kind: "sqlstate", handleId: r.readU32() },
       };
     case Opcode.STAT:
-      return {
-        requestId,
-        request: { kind: "stat", handleId: r.readU32() },
-      };
-    case Opcode.ESCAPE_STRING:
+      return { requestId, request: { kind: "stat", handleId: r.readU32() } };
+    case Opcode.EXEC:
       return {
         requestId,
         request: {
-          kind: "escape_string",
-          handleId: r.readU32(),
-          input: r.readString(),
-        },
-      };
-    case Opcode.ESCAPE_IDENTIFIER:
-      return {
-        requestId,
-        request: {
-          kind: "escape_identifier",
-          handleId: r.readU32(),
-          input: r.readString(),
-        },
-      };
-    case Opcode.FORMAT:
-      return {
-        requestId,
-        request: {
-          kind: "format",
-          handleId: r.readU32(),
-          template: r.readString(),
-          args: r.readArgs(),
-        },
-      };
-    case Opcode.TQUERY:
-      return {
-        requestId,
-        request: {
-          kind: "tquery",
+          kind: "exec",
           handleId: r.readU32(),
           amxId: r.readU32(),
-          query: r.readString(),
+          sql: r.readString(),
+          params: r.readParams(),
           callback: r.readString(),
           args: r.readArgs(),
         },
       };
-    case Opcode.PQUERY:
+    case Opcode.EXEC_ORDERED:
       return {
         requestId,
         request: {
-          kind: "pquery",
+          kind: "exec_ordered",
           handleId: r.readU32(),
           amxId: r.readU32(),
-          query: r.readString(),
+          queueKey: r.readString(),
+          sql: r.readString(),
+          params: r.readParams(),
           callback: r.readString(),
           args: r.readArgs(),
         },
       };
-    case Opcode.QUERY:
+    case Opcode.EXEC_SYNC:
       return {
         requestId,
         request: {
-          kind: "query",
+          kind: "exec_sync",
           handleId: r.readU32(),
-          query: r.readString(),
-          useCache: r.readU8() !== 0,
+          sql: r.readString(),
+          params: r.readParams(),
         },
-      };
-    case Opcode.TQUERY_FILE:
-      return {
-        requestId,
-        request: {
-          kind: "tquery_file",
-          handleId: r.readU32(),
-          amxId: r.readU32(),
-          filePath: r.readString(),
-          callback: r.readString(),
-          args: r.readArgs(),
-        },
-      };
-    case Opcode.QUERY_FILE:
-      return {
-        requestId,
-        request: {
-          kind: "query_file",
-          handleId: r.readU32(),
-          filePath: r.readString(),
-          useCache: r.readU8() !== 0,
-        },
-      };
-    case Opcode.CACHE_GET_ROW_COUNT:
-      return { requestId, request: { kind: "cache_get_row_count" } };
-    case Opcode.CACHE_GET_FIELD_COUNT:
-      return { requestId, request: { kind: "cache_get_field_count" } };
-    case Opcode.CACHE_GET_RESULT_COUNT:
-      return { requestId, request: { kind: "cache_get_result_count" } };
-    case Opcode.CACHE_GET_FIELD_NAME:
-      return {
-        requestId,
-        request: { kind: "cache_get_field_name", fieldIndex: r.readU32() },
-      };
-    case Opcode.CACHE_GET_FIELD_TYPE:
-      return {
-        requestId,
-        request: { kind: "cache_get_field_type", fieldIndex: r.readU32() },
-      };
-    case Opcode.CACHE_SET_RESULT:
-      return {
-        requestId,
-        request: { kind: "cache_set_result", resultIndex: r.readU32() },
-      };
-    case Opcode.CACHE_GET_VALUE_INDEX:
-      return {
-        requestId,
-        request: {
-          kind: "cache_get_value_index",
-          rowIdx: r.readU32(),
-          colIdx: r.readU32(),
-        },
-      };
-    case Opcode.CACHE_GET_VALUE_INDEX_INT:
-      return {
-        requestId,
-        request: {
-          kind: "cache_get_value_index_int",
-          rowIdx: r.readU32(),
-          colIdx: r.readU32(),
-        },
-      };
-    case Opcode.CACHE_GET_VALUE_INDEX_FLOAT:
-      return {
-        requestId,
-        request: {
-          kind: "cache_get_value_index_float",
-          rowIdx: r.readU32(),
-          colIdx: r.readU32(),
-        },
-      };
-    case Opcode.CACHE_IS_VALUE_INDEX_NULL:
-      return {
-        requestId,
-        request: {
-          kind: "cache_is_value_index_null",
-          rowIdx: r.readU32(),
-          colIdx: r.readU32(),
-        },
-      };
-    case Opcode.CACHE_GET_VALUE_NAME:
-      return {
-        requestId,
-        request: {
-          kind: "cache_get_value_name",
-          rowIdx: r.readU32(),
-          colName: r.readString(),
-        },
-      };
-    case Opcode.CACHE_GET_VALUE_NAME_INT:
-      return {
-        requestId,
-        request: {
-          kind: "cache_get_value_name_int",
-          rowIdx: r.readU32(),
-          colName: r.readString(),
-        },
-      };
-    case Opcode.CACHE_GET_VALUE_NAME_FLOAT:
-      return {
-        requestId,
-        request: {
-          kind: "cache_get_value_name_float",
-          rowIdx: r.readU32(),
-          colName: r.readString(),
-        },
-      };
-    case Opcode.CACHE_IS_VALUE_NAME_NULL:
-      return {
-        requestId,
-        request: {
-          kind: "cache_is_value_name_null",
-          rowIdx: r.readU32(),
-          colName: r.readString(),
-        },
-      };
-    case Opcode.CACHE_SAVE:
-      return { requestId, request: { kind: "cache_save" } };
-    case Opcode.CACHE_DELETE:
-      return {
-        requestId,
-        request: { kind: "cache_delete", cacheId: r.readU32() },
-      };
-    case Opcode.CACHE_SET_ACTIVE:
-      return {
-        requestId,
-        request: { kind: "cache_set_active", cacheId: r.readU32() },
-      };
-    case Opcode.CACHE_UNSET_ACTIVE:
-      return { requestId, request: { kind: "cache_unset_active" } };
-    case Opcode.CACHE_IS_ANY_ACTIVE:
-      return { requestId, request: { kind: "cache_is_any_active" } };
-    case Opcode.CACHE_IS_VALID:
-      return {
-        requestId,
-        request: { kind: "cache_is_valid", cacheId: r.readU32() },
-      };
-    case Opcode.CACHE_AFFECTED_ROWS:
-      return { requestId, request: { kind: "cache_affected_rows" } };
-    case Opcode.CACHE_INSERT_ID:
-      return { requestId, request: { kind: "cache_insert_id" } };
-    case Opcode.CACHE_GET_EXEC_TIME:
-      return {
-        requestId,
-        request: { kind: "cache_get_exec_time", unit: r.readU32() },
-      };
-    case Opcode.CACHE_GET_QUERY_STRING:
-      return { requestId, request: { kind: "cache_get_query_string" } };
-    case Opcode.CACHE_COMPLETE_CALLBACK:
-      return {
-        requestId,
-        request: { kind: "cache_complete_callback", cacheId: r.readU32() },
       };
     case Opcode.TX_BEGIN:
       return {
@@ -774,24 +559,25 @@ export function decodeRequestPayload(payload: Buffer): DecodedRequestFrame {
           readOnly: r.readU8() !== 0,
         },
       };
-    case Opcode.TX_QUERY:
+    case Opcode.TX_EXEC_SYNC:
       return {
         requestId,
         request: {
-          kind: "tx_query",
+          kind: "tx_exec_sync",
           txId: r.readU32(),
-          query: r.readString(),
-          useCache: r.readU8() !== 0,
+          sql: r.readString(),
+          params: r.readParams(),
         },
       };
-    case Opcode.TX_TQUERY:
+    case Opcode.TX_EXEC:
       return {
         requestId,
         request: {
-          kind: "tx_tquery",
+          kind: "tx_exec",
           txId: r.readU32(),
           amxId: r.readU32(),
-          query: r.readString(),
+          sql: r.readString(),
+          params: r.readParams(),
           callback: r.readString(),
           args: r.readArgs(),
         },
@@ -861,7 +647,8 @@ export function decodeRequestPayload(payload: Buffer): DecodedRequestFrame {
         request: {
           kind: "batch_add",
           batchId: r.readU32(),
-          query: r.readString(),
+          sql: r.readString(),
+          params: r.readParams(),
         },
       };
     case Opcode.BATCH_EXEC:
@@ -878,11 +665,7 @@ export function decodeRequestPayload(payload: Buffer): DecodedRequestFrame {
     case Opcode.BATCH_EXEC_SYNC:
       return {
         requestId,
-        request: {
-          kind: "batch_exec_sync",
-          batchId: r.readU32(),
-          useCache: r.readU8() !== 0,
-        },
+        request: { kind: "batch_exec_sync", batchId: r.readU32() },
       };
     case Opcode.BATCH_DISCARD:
       return {
@@ -907,13 +690,6 @@ export function encodeResponse(
         .writeU8(response.ok ? 1 : 0)
         .writeI32(response.value)
         .toFramedBuffer();
-    case "float":
-      return w
-        .writeU8(Opcode.RES_FLOAT)
-        .writeU32(requestId)
-        .writeU8(response.ok ? 1 : 0)
-        .writeF32(response.value)
-        .toFramedBuffer();
     case "string":
       return w
         .writeU8(Opcode.RES_STRING)
@@ -927,6 +703,12 @@ export function encodeResponse(
         .writeU32(requestId)
         .writeI32(response.code)
         .writeString(response.message)
+        .toFramedBuffer();
+    case "result":
+      return w
+        .writeU8(Opcode.RES_RESULT)
+        .writeU32(requestId)
+        .writeResultBundle(response.bundle)
         .toFramedBuffer();
     default: {
       const _exhaustive: never = response;
@@ -943,21 +725,21 @@ export function encodeAsyncEvent(event: AsyncEvent): Buffer {
         .writeU8(Opcode.EVT_CALLBACK)
         .writeU32(0)
         .writeU32(event.amxId)
-        .writeU32(event.cacheId)
         .writeString(event.callback)
         .writeArgs(event.args)
+        .writeResultBundle(event.bundle)
         .toFramedBuffer();
-    case "query_error":
+    case "error":
       return w
-        .writeU8(Opcode.EVT_QUERY_ERROR)
+        .writeU8(Opcode.EVT_ERROR)
         .writeU32(0)
         .writeU32(event.amxId)
+        .writeU32(event.handleId)
         .writeI32(event.errorCode)
         .writeString(event.sqlstate)
         .writeString(event.error)
         .writeString(event.callback)
         .writeString(event.query)
-        .writeU32(event.handleId)
         .toFramedBuffer();
     default: {
       const _exhaustive: never = event;
@@ -966,9 +748,6 @@ export function encodeAsyncEvent(event: AsyncEvent): Buffer {
   }
 }
 
-/**
- * Incremental stream framer for TCP / Unix socket / Named Pipe chunks.
- */
 export class FrameDecoder {
   private buffer: Buffer = Buffer.alloc(0);
 

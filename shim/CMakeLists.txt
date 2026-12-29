@@ -8,6 +8,8 @@ option(SAMP_BUILD_32BIT "Compile 32-bit x86 binary for SA-MP / open.mp server" O
 
 add_library(pgsql SHARED
     src/wire.c
+    src/stmt.c
+    src/result.c
     src/plugin.c
 )
 

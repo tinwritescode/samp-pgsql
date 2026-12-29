@@ -1,7 +1,7 @@
 {
   "name": "samp-pgsql-daemon",
-  "version": "0.1.0",
-  "description": "TypeScript PostgreSQL daemon for SA-MP / open.mp (pBlueG R41-style API)",
+  "version": "0.2.0",
+  "description": "TypeScript PostgreSQL daemon for SA-MP / open.mp (parameterized queries, keyed queues, zero-IPC results, transactions)",
   "type": "module",
   "private": true,
   "scripts": {

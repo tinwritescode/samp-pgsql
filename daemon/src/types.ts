@@ -2,7 +2,6 @@ import { z } from "zod";
 
 export type HandleId = number & { readonly __brand: "HandleId" };
 export type OptionId = number & { readonly __brand: "OptionId" };
-export type CacheId = number & { readonly __brand: "CacheId" };
 export type TxId = number & { readonly __brand: "TxId" };
 export type BatchId = number & { readonly __brand: "BatchId" };
 export type AmxId = number & { readonly __brand: "AmxId" };
@@ -16,10 +15,6 @@ export function isHandleId(value: number): value is HandleId {
 }
 
 export function isOptionId(value: number): value is OptionId {
-  return isPositiveInt(value);
-}
-
-export function isCacheId(value: number): value is CacheId {
   return isPositiveInt(value);
 }
 
@@ -72,7 +67,7 @@ export function isolationLevelToSql(level: number): string {
   }
 }
 
-/** PostgreSQL SQLSTATE codes that are safe to retry by re-running the transaction. */
+/** PostgreSQL SQLSTATE codes safe to retry by re-running the entire transaction. */
 export function isRetryableTxSqlState(sqlstate: string): boolean {
   const normalized = sqlstate.trim().toUpperCase();
   return normalized === "40001" || normalized === "40P01";
@@ -106,14 +101,37 @@ export const PgFieldType = {
 
 export type PgFieldTypeValue = (typeof PgFieldType)[keyof typeof PgFieldType];
 
-/** Matches E_PG_EXECTIME_UNIT in include/a_pgsql.inc */
-export const ExecTimeUnit = {
-  MILLISECONDS: 0,
-  MICROSECONDS: 1,
-} as const;
+export type QueryParam =
+  | { readonly kind: "null" }
+  | { readonly kind: "int"; readonly value: number }
+  | { readonly kind: "float"; readonly value: number }
+  | { readonly kind: "bool"; readonly value: boolean }
+  | { readonly kind: "string"; readonly value: string };
 
-export type ExecTimeUnitValue =
-  (typeof ExecTimeUnit)[keyof typeof ExecTimeUnit];
+export function unwrapQueryParams(
+  params: readonly QueryParam[],
+): (string | number | boolean | null)[] {
+  return params.map((p) => {
+    switch (p.kind) {
+      case "null":
+        return null;
+      case "int":
+      case "float":
+      case "bool":
+      case "string":
+        return p.value;
+      default: {
+        const _exhaustive: never = p;
+        return _exhaustive;
+      }
+    }
+  });
+}
+
+export interface ParameterizedQuery {
+  readonly sql: string;
+  readonly params: readonly QueryParam[];
+}
 
 export type CallbackArg =
   | { readonly kind: "int"; readonly value: number }
@@ -163,7 +181,6 @@ export interface PgErrorInfo {
 
 export interface ResultFieldMeta {
   readonly name: string;
-  readonly oid: number;
   readonly fieldType: PgFieldTypeValue;
 }
 
@@ -184,19 +201,19 @@ export type AsyncEvent =
   | {
       readonly kind: "callback";
       readonly amxId: number;
-      readonly cacheId: number;
       readonly callback: string;
       readonly args: readonly CallbackArg[];
+      readonly bundle: QueryResultBundle;
     }
   | {
-      readonly kind: "query_error";
+      readonly kind: "error";
       readonly amxId: number;
+      readonly handleId: number;
       readonly errorCode: number;
       readonly sqlstate: string;
       readonly error: string;
       readonly callback: string;
       readonly query: string;
-      readonly handleId: number;
     };
 
 export function mapOidToFieldType(oid: number): PgFieldTypeValue {
@@ -256,10 +273,6 @@ export function mapOidToFieldType(oid: number): PgFieldTypeValue {
   }
 }
 
-/**
- * Maps PostgreSQL 5-character SQLSTATE (e.g. "23505", "42P01") to a deterministic
- * non-zero numeric error code for Pawn `pg_errno()` / `OnPgQueryError(errorid, ...)`.
- */
 export function sqlstateToErrno(sqlstate: string): number {
   if (!sqlstate) return 1;
   const trimmed = sqlstate.trim().toUpperCase();

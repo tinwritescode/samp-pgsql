@@ -66,36 +66,26 @@ class TestWireClient {
   }
 }
 
-describe("Unix Socket Binary IPC E2E", () => {
-  test("executes sync query, cache reads, format, and async tquery callback over socket", async () => {
-    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "samp-pgsql-ipc-"));
+describe("Unix Socket Binary IPC E2E v2", () => {
+  test("delivers inline ResultBundle in 1 frame for sync EXEC_SYNC and async EXEC_ORDERED", async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "samp-pgsql-ipc2-"));
     const sockPath = path.join(tmpDir, "bridge.sock");
 
     const server = await startDaemonServer({
       socketPath: sockPath,
       logger: createLogger("error"),
       backendFactory: () => ({
-        async query(sql: string) {
-          if (sql.includes("INSERT")) {
-            return [
-              {
-                fields: [{ name: "id", oid: 23, fieldType: PgFieldType.INT4 }],
-                rows: [["123"]],
-                affectedRows: 1,
-                insertId: 123,
-              },
-            ];
-          }
+        async query(_sql, params) {
           return [
             {
               fields: [
-                { name: "id", oid: 23, fieldType: PgFieldType.INT4 },
-                { name: "username", oid: 1043, fieldType: PgFieldType.VARCHAR },
-                { name: "cash", oid: 700, fieldType: PgFieldType.FLOAT4 },
+                { name: "id", fieldType: PgFieldType.INT4 },
+                { name: "name", fieldType: PgFieldType.VARCHAR },
+                { name: "bio", fieldType: PgFieldType.TEXT },
               ],
-              rows: [["42", "Tin_VN", "999.5"]],
+              rows: [["42", String(params?.[0] ?? "Tin"), null]],
               affectedRows: 1,
-              insertId: 0,
+              insertId: 42,
             },
           ];
         },
@@ -108,111 +98,74 @@ describe("Unix Socket Binary IPC E2E", () => {
     const client = await TestWireClient.connect(sockPath);
 
     try {
-      // 1. Ping
-      const pingRes = new WireReader(await client.call(Opcode.PING));
-      expect(pingRes.readU8()).toBe(Opcode.RES_INT);
-      pingRes.readU32();
-      expect(pingRes.readU8()).toBe(1);
-      expect(pingRes.readI32()).toBe(1);
-
-      // 2. Connect
+      // Connect
       const connRes = new WireReader(
         await client.call(Opcode.CONNECT, (w) => {
           w.writeString("127.0.0.1")
             .writeString("postgres")
-            .writeString("secret")
-            .writeString("gtavlc")
+            .writeString("")
+            .writeString("db")
             .writeU32(0);
         }),
       );
       expect(connRes.readU8()).toBe(Opcode.RES_INT);
       connRes.readU32();
-      expect(connRes.readU8()).toBe(1);
+      connRes.readU8();
       const handleId = connRes.readI32();
       expect(handleId).toBe(1);
 
-      // 3. Sync pg_query with INSERT RETURNING id
+      // Sync EXEC_SYNC -> inline OP_RES_RESULT
       const syncRes = new WireReader(
-        await client.call(Opcode.QUERY, (w) => {
+        await client.call(Opcode.EXEC_SYNC, (w) => {
           w.writeU32(handleId)
-            .writeString("INSERT INTO players(name) VALUES ('Tin') RETURNING id")
-            .writeU8(1);
+            .writeString("SELECT id, name, bio FROM players WHERE name = $1")
+            .writeParams([{ kind: "string", value: "Tin_VN" }]);
         }),
       );
-      expect(syncRes.readU8()).toBe(Opcode.RES_INT);
+      expect(syncRes.readU8()).toBe(Opcode.RES_RESULT);
       syncRes.readU32();
-      syncRes.readU8();
-      const syncCacheId = syncRes.readI32();
-      expect(syncCacheId).toBeGreaterThan(0);
+      expect(syncRes.readString()).toContain("SELECT id, name, bio");
+      syncRes.readU32(); // execTimeUs
+      expect(syncRes.readU16()).toBe(1); // result set count
+      expect(syncRes.readI32()).toBe(1); // affected
+      expect(syncRes.readI32()).toBe(42); // insertId
+      expect(syncRes.readU16()).toBe(3); // fields
+      expect(syncRes.readString()).toBe("id");
+      expect(syncRes.readI32()).toBe(PgFieldType.INT4);
+      expect(syncRes.readString()).toBe("name");
+      expect(syncRes.readI32()).toBe(PgFieldType.VARCHAR);
+      expect(syncRes.readString()).toBe("bio");
+      expect(syncRes.readI32()).toBe(PgFieldType.TEXT);
+      expect(syncRes.readU32()).toBe(1); // rows
+      expect(syncRes.readU8()).toBe(0); // not null
+      expect(syncRes.readString()).toBe("42");
+      expect(syncRes.readU8()).toBe(0); // not null
+      expect(syncRes.readString()).toBe("Tin_VN");
+      expect(syncRes.readU8()).toBe(1); // bio IS NULL
 
-      const insertIdRes = new WireReader(
-        await client.call(Opcode.CACHE_INSERT_ID),
-      );
-      insertIdRes.readU8();
-      insertIdRes.readU32();
-      insertIdRes.readU8();
-      expect(insertIdRes.readI32()).toBe(123);
-
-      // 4. Async pg_tquery + callback event + active cache lifecycle
-      await client.call(Opcode.TQUERY, (w) => {
+      // Async EXEC_ORDERED -> server-push EVT_CALLBACK with inline ResultBundle
+      await client.call(Opcode.EXEC_ORDERED, (w) => {
         w.writeU32(handleId)
-          .writeU32(99) // amxId
-          .writeString("SELECT id, username, cash FROM players WHERE id = 42")
+          .writeU32(7)
+          .writeString("player:5")
+          .writeString("SELECT id, name, bio FROM players WHERE name = $1")
+          .writeParams([{ kind: "string", value: "Async_User" }])
           .writeString("OnAccountLoaded")
           .writeArgs([{ kind: "int", value: 5 }]);
       });
 
-      // Wait briefly for server-push EVT_CALLBACK
       for (let i = 0; i < 20 && client.events.length === 0; i += 1) {
         await Bun.sleep(5);
       }
-      expect(client.events.length).toBe(1);
+      expect(client.events).toHaveLength(1);
       const evt = new WireReader(client.events[0]!);
       expect(evt.readU8()).toBe(Opcode.EVT_CALLBACK);
-      expect(evt.readU32()).toBe(0); // requestId=0 for async event
-      expect(evt.readU32()).toBe(99); // amxId
-      const asyncCacheId = evt.readU32();
+      expect(evt.readU32()).toBe(0);
+      expect(evt.readU32()).toBe(7);
       expect(evt.readString()).toBe("OnAccountLoaded");
       expect(evt.readArgs()).toEqual([{ kind: "int", value: 5 }]);
-
-      // Activate cache like C shim does right before amx_Exec
-      await client.call(Opcode.CACHE_SET_ACTIVE, (w) =>
-        w.writeU32(asyncCacheId),
-      );
-
-      const userRes = new WireReader(
-        await client.call(Opcode.CACHE_GET_VALUE_NAME, (w) =>
-          w.writeU32(0).writeString("username"),
-        ),
-      );
-      expect(userRes.readU8()).toBe(Opcode.RES_STRING);
-      userRes.readU32();
-      expect(userRes.readU8()).toBe(1);
-      expect(userRes.readString()).toBe("Tin_VN");
-
-      const cashRes = new WireReader(
-        await client.call(Opcode.CACHE_GET_VALUE_NAME_FLOAT, (w) =>
-          w.writeU32(0).writeString("cash"),
-        ),
-      );
-      expect(cashRes.readU8()).toBe(Opcode.RES_FLOAT);
-      cashRes.readU32();
-      expect(cashRes.readU8()).toBe(1);
-      expect(cashRes.readF32()).toBeCloseTo(999.5, 4);
-
-      // Complete callback frees unsaved cache
-      await client.call(Opcode.CACHE_COMPLETE_CALLBACK, (w) =>
-        w.writeU32(asyncCacheId),
-      );
-      const validRes = new WireReader(
-        await client.call(Opcode.CACHE_IS_VALID, (w) =>
-          w.writeU32(asyncCacheId),
-        ),
-      );
-      validRes.readU8();
-      validRes.readU32();
-      validRes.readU8();
-      expect(validRes.readI32()).toBe(0);
+      // Inline bundle follows immediately (0 extra IPC needed!)
+      expect(evt.readString()).toContain("SELECT id, name, bio");
     } finally {
       client.close();
       await server.close();

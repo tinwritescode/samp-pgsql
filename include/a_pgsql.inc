@@ -1,8 +1,10 @@
 /**
- * SA-MP / open.mp PostgreSQL plugin (samp-pgsql) v0.1.0
+ * samp-pgsql v0.2.0 — Modern PostgreSQL plugin for SA-MP / open.mp
  *
- * API inspired by pBlueG's SA-MP-MySQL R41, backed by a TypeScript (Bun)
- * daemon using `pg` and a thin C11 AMX shim.
+ * - True parameterized statements ($1, $2, ...) — zero SQL injection, no format buffers
+ * - Clear execution semantics: pg_exec (async pool), pg_exec_ordered (keyed FIFO), pg_exec_sync (blocking)
+ * - Explicit PgResult handles with 0-IPC local reads: pg_scan, pg_scan_cols, pg_int/pg_float/pg_bool/pg_str
+ * - Pinned PgTx transactions (with savepoints & idle timeout) + atomic retryable PgBatch
  */
 
 #if defined _pgsql_included
@@ -57,21 +59,17 @@ enum E_PG_FIELD_TYPE
 	PG_TYPE_UNKNOWN
 };
 
-enum E_PG_EXECTIME_UNIT
-{
-	PG_MILLISECONDS = 0,
-	PG_MICROSECONDS = 1
-};
-
 #define PG_DEFAULT_HANDLE Pg:1
 #define PG_INVALID_HANDLE Pg:0
-#define PG_INVALID_CACHE PgCache:0
-#define PG_INVALID_OPT PgOpt:0
-#define PG_INVALID_TX PgTx:0
-#define PG_INVALID_BATCH PgBatch:0
+#define PG_INVALID_OPT    PgOpt:0
+#define PG_INVALID_STMT   PgStmt:0
+#define PG_INVALID_RESULT PgResult:0
+#define PG_INVALID_TX     PgTx:0
+#define PG_INVALID_BATCH  PgBatch:0
 
 
-// Connection & Options
+// ==================== Connection & Options ====================
+
 native PgOpt:pg_init_options();
 native pg_set_option(PgOpt:option_id, E_PG_OPTION:type, {Float, _}:...);
 
@@ -80,34 +78,89 @@ native Pg:pg_connect_uri(const uri[], PgOpt:option_id = PG_INVALID_OPT);
 native Pg:pg_connect_file(const file_name[] = "pgsql.ini");
 native pg_close(Pg:handle = PG_DEFAULT_HANDLE);
 
-native pg_unprocessed_queries(Pg:handle = PG_DEFAULT_HANDLE);
+native pg_pending_queries(Pg:handle = PG_DEFAULT_HANDLE);
 native pg_errno(Pg:handle = PG_DEFAULT_HANDLE);
 native pg_error(destination[], max_len = sizeof(destination), Pg:handle = PG_DEFAULT_HANDLE);
 native pg_sqlstate(destination[], max_len = sizeof(destination), Pg:handle = PG_DEFAULT_HANDLE);
 native pg_stat(destination[], max_len = sizeof(destination), Pg:handle = PG_DEFAULT_HANDLE);
 
 
-// Escaping & Formatting
-// Specifiers: %e (escaped literal content), %q (escaped + single-quoted), %I (escaped identifier),
-// %s (raw), %d/%i (int), %f/%.Nf (float), %x/%X (hex), %b (binary), %% (literal %)
-native pg_escape_string(const source[], destination[], max_len = sizeof(destination), Pg:handle = PG_DEFAULT_HANDLE);
-native pg_escape_identifier(const source[], destination[], max_len = sizeof(destination), Pg:handle = PG_DEFAULT_HANDLE);
-native pg_format(Pg:handle, output[], max_len, const format[], {Pg, Float, _}:...);
+// ==================== Parameterized Statements (0-IPC builder) ====================
+
+native PgStmt:pg_stmt(Pg:handle, const sql[]);
+native pg_bind_int(PgStmt:stmt, value);
+native pg_bind_float(PgStmt:stmt, Float:value);
+native pg_bind_bool(PgStmt:stmt, bool:value);
+native pg_bind_str(PgStmt:stmt, const value[]);
+native pg_bind_null(PgStmt:stmt);
+native pg_stmt_free(PgStmt:stmt);
 
 
-// Queries
-native pg_tquery(Pg:handle, const query[], const callback[] = "", const format[] = "", {Pg, Float, _}:...);
-native pg_pquery(Pg:handle, const query[], const callback[] = "", const format[] = "", {Pg, Float, _}:...);
-native PgCache:pg_query(Pg:handle, const query[], bool:use_cache = true);
-native pg_tquery_file(Pg:handle, const file_path[], const callback[] = "", const format[] = "", {Pg, Float, _}:...);
-native PgCache:pg_query_file(Pg:handle, const file_path[], bool:use_cache = false);
+// ==================== Execution ====================
+
+// Default async execution across connection pool. Consumes `stmt`.
+// Callback signature: forward OnDone(PgResult:res, ...);
+native pg_exec(PgStmt:stmt, const callback[] = "", const format[] = "", {Pg, PgResult, PgTx, Float, bool, _}:...);
+
+// Ordered async execution keyed by `queue_key` (e.g. "player:42"):
+// same key runs strictly FIFO, different keys run concurrently across the pool. Consumes `stmt`.
+native pg_exec_ordered(PgStmt:stmt, const queue_key[], const callback[] = "", const format[] = "", {Pg, PgResult, PgTx, Float, bool, _}:...);
+
+// Blocking synchronous execution (intended for startup/init). Consumes `stmt`.
+// Caller must free the returned PgResult with pg_result_free(res).
+native PgResult:pg_exec_sync(PgStmt:stmt);
+
+// Shorthand for static SQL without parameters
+native pg_exec_raw(Pg:handle, const sql[], const callback[] = "", const format[] = "", {Pg, PgResult, PgTx, Float, bool, _}:...);
+native PgResult:pg_exec_raw_sync(Pg:handle, const sql[]);
 
 
-// Interactive Transactions (pinned PoolClient + Savepoints + idle-tx auto-rollback)
+// ==================== Zero-IPC Result Readers ====================
+
+native pg_rows(PgResult:res);
+native pg_cols(PgResult:res);
+native pg_results(PgResult:res);
+native pg_select_result(PgResult:res, result_index);
+
+native pg_affected(PgResult:res);
+native pg_insert_id(PgResult:res);
+native pg_exec_time_us(PgResult:res);
+native pg_query_str(PgResult:res, destination[], max_len = sizeof(destination));
+
+native pg_col_name(PgResult:res, col_index, destination[], max_len = sizeof(destination));
+native E_PG_FIELD_TYPE:pg_col_type(PgResult:res, col_index);
+
+native bool:pg_is_null(PgResult:res, row, const col_name[]);
+native bool:pg_is_null_idx(PgResult:res, row, col_index);
+
+// Direct value getters with NULL/missing fallback
+native pg_int(PgResult:res, row, const col_name[], fallback = 0);
+native pg_int_idx(PgResult:res, row, col_index, fallback = 0);
+native Float:pg_float(PgResult:res, row, const col_name[], Float:fallback = 0.0);
+native Float:pg_float_idx(PgResult:res, row, col_index, Float:fallback = 0.0);
+native bool:pg_bool(PgResult:res, row, const col_name[], bool:fallback = false);
+native bool:pg_bool_idx(PgResult:res, row, col_index, bool:fallback = false);
+native bool:pg_str(PgResult:res, row, const col_name[], destination[], max_len = sizeof(destination), const fallback[] = "");
+native bool:pg_str_idx(PgResult:res, row, col_index, destination[], max_len = sizeof(destination), const fallback[] = "");
+
+// One-line row unpackers (0 IPC):
+// - pg_scan(res, row, "ddfs[24]b", id, cash, hp, name, vip);  (use '_' to skip a column)
+// - pg_scan_cols(res, row, "id:d, cash:d, health:f, name:s[24], vip:b", id, cash, hp, name, vip);
+native pg_scan(PgResult:res, row, const spec[], {Float, bool, _}:...);
+native pg_scan_cols(PgResult:res, row, const spec[], {Float, bool, _}:...);
+
+// Result lifetime (async callback results auto-free after callback unless pg_result_keep is called)
+native pg_result_keep(PgResult:res);
+native pg_result_free(PgResult:res);
+native bool:pg_result_is_valid(PgResult:res);
+
+
+// ==================== Interactive Pinned Transactions (PgTx) ====================
+
 native PgTx:pg_tx_begin(Pg:handle = PG_DEFAULT_HANDLE, E_PG_ISOLATION:isolation = PG_ISO_READ_COMMITTED, bool:read_only = false);
-native PgCache:pg_tx_query(PgTx:tx, const query[], bool:use_cache = true);
-native pg_tx_tquery(PgTx:tx, const query[], const callback[] = "", const format[] = "", {Pg, PgTx, Float, _}:...);
-native pg_tx_commit(PgTx:tx, const callback[] = "", const format[] = "", {Pg, PgTx, Float, _}:...);
+native pg_tx_exec(PgTx:tx, PgStmt:stmt, const callback[] = "", const format[] = "", {Pg, PgResult, PgTx, Float, bool, _}:...);
+native PgResult:pg_tx_exec_sync(PgTx:tx, PgStmt:stmt);
+native pg_tx_commit(PgTx:tx, const callback[] = "", const format[] = "", {Pg, PgResult, PgTx, Float, bool, _}:...);
 native pg_tx_rollback(PgTx:tx);
 native bool:pg_tx_is_active(PgTx:tx);
 native pg_tx_savepoint(PgTx:tx, const name[]);
@@ -115,91 +168,16 @@ native pg_tx_rollback_to(PgTx:tx, const name[]);
 native pg_tx_release_savepoint(PgTx:tx, const name[]);
 
 
-// Atomic Retryable Batch Transactions (auto-retries deadlock 40P01 & serialization 40001)
+// ==================== Atomic Retryable Batch Transactions (PgBatch) ====================
+
 native PgBatch:pg_batch_create(Pg:handle = PG_DEFAULT_HANDLE, E_PG_ISOLATION:isolation = PG_ISO_READ_COMMITTED, bool:read_only = false, max_retries = 3);
-native pg_batch_add(PgBatch:batch, const query[]);
-native pg_batch_exec(PgBatch:batch, const callback[] = "", const format[] = "", {Pg, PgBatch, Float, _}:...);
-native PgCache:pg_batch_exec_sync(PgBatch:batch, bool:use_cache = true);
+native pg_batch_add(PgBatch:batch, PgStmt:stmt);
+native pg_batch_add_raw(PgBatch:batch, const sql[]);
+native pg_batch_exec(PgBatch:batch, const callback[] = "", const format[] = "", {Pg, PgResult, PgBatch, Float, bool, _}:...);
+native PgResult:pg_batch_exec_sync(PgBatch:batch);
 native pg_batch_discard(PgBatch:batch);
 
 
-// Cache functions
-native pg_cache_get_row_count(&destination);
-native pg_cache_get_field_count(&destination);
-native pg_cache_get_result_count(&destination);
-native pg_cache_get_field_name(field_index, destination[], max_len = sizeof(destination));
-native E_PG_FIELD_TYPE:pg_cache_get_field_type(field_index);
-native pg_cache_set_result(result_index);
+// ==================== Forward Declarations ====================
 
-stock pg_cache_num_rows()
-{
-	new row_count;
-	pg_cache_get_row_count(row_count);
-	return row_count;
-}
-
-stock pg_cache_num_fields()
-{
-	new field_count;
-	pg_cache_get_field_count(field_count);
-	return field_count;
-}
-
-stock pg_cache_num_results()
-{
-	new result_count;
-	pg_cache_get_result_count(result_count);
-	return result_count;
-}
-
-// Overload macros (matching pBlueG R41 ergonomics: column index OR column name)
-#define pg_cache_get_value(%1) (_:PGCGV0:PGCGV1:PGCGV2:pg_cache_get_ovrld_value(%1))
-#define PGCGV0:PGCGV1:PGCGV2:pg_cache_get_ovrld_value(%1,"%2",%3) pg_cache_get_value_name(%1,#%2,%3)
-#define PGCGV1:PGCGV2:pg_cache_get_ovrld_value(%1,%8string%9:%2,%3) pg_cache_get_value_name(%1,%2,%3)
-#define PGCGV2:pg_cache_get_ovrld_value(%1,%2,%3) pg_cache_get_value_index(%1,%2,%3)
-
-#define pg_cache_get_value_int(%1) (_:PGCGVI0:PGCGVI1:PGCGVI2:pg_cache_get_value_int_ovrld(%1))
-#define PGCGVI0:PGCGVI1:PGCGVI2:pg_cache_get_value_int_ovrld(%1,"%2",%3) pg_cache_get_value_name_int(%1,#%2,%3)
-#define PGCGVI1:PGCGVI2:pg_cache_get_value_int_ovrld(%1,%8string%9:%2,%3) pg_cache_get_value_name_int(%1,%2,%3)
-#define PGCGVI2:pg_cache_get_value_int_ovrld(%1,%2,%3) pg_cache_get_value_index_int(%1,%2,%3)
-
-#define pg_cache_get_value_float(%1) (_:PGCGVF0:PGCGVF1:PGCGVF2:pg_cache_get_value_float_ovrld(%1))
-#define PGCGVF0:PGCGVF1:PGCGVF2:pg_cache_get_value_float_ovrld(%1,"%2",%3) pg_cache_get_value_name_float(%1,#%2,%3)
-#define PGCGVF1:PGCGVF2:pg_cache_get_value_float_ovrld(%1,%8string%9:%2,%3) pg_cache_get_value_name_float(%1,%2,%3)
-#define PGCGVF2:pg_cache_get_value_float_ovrld(%1,%2,%3) pg_cache_get_value_index_float(%1,%2,%3)
-
-#define pg_cache_get_value_bool(%1) pg_cache_get_value_int(%1)
-
-#define pg_cache_is_value_null(%1) (_:PGCIVN0:PGCIVN1:PGCIVN2:pg_cache_is_value_null_ovrld(%1))
-#define PGCIVN0:PGCIVN1:PGCIVN2:pg_cache_is_value_null_ovrld(%1,"%2",%3) pg_cache_is_value_name_null(%1,#%2,%3)
-#define PGCIVN1:PGCIVN2:pg_cache_is_value_null_ovrld(%1,%8string%9:%2,%3) pg_cache_is_value_name_null(%1,%2,%3)
-#define PGCIVN2:pg_cache_is_value_null_ovrld(%1,%2,%3) pg_cache_is_value_index_null(%1,%2,%3)
-
-native pg_cache_get_value_index(row_idx, column_idx, destination[], max_len = sizeof(destination));
-native pg_cache_get_value_index_int(row_idx, column_idx, &destination);
-native pg_cache_get_value_index_float(row_idx, column_idx, &Float:destination);
-native pg_cache_get_value_index_bool(row_idx, column_idx, &bool:destination) = pg_cache_get_value_index_int;
-native pg_cache_is_value_index_null(row_idx, column_idx, &bool:destination);
-
-native pg_cache_get_value_name(row_idx, const column_name[], destination[], max_len = sizeof(destination));
-native pg_cache_get_value_name_int(row_idx, const column_name[], &destination);
-native pg_cache_get_value_name_float(row_idx, const column_name[], &Float:destination);
-native pg_cache_get_value_name_bool(row_idx, const column_name[], &bool:destination) = pg_cache_get_value_name_int;
-native pg_cache_is_value_name_null(row_idx, const column_name[], &bool:destination);
-
-native PgCache:pg_cache_save();
-native pg_cache_delete(PgCache:cache_id);
-native pg_cache_set_active(PgCache:cache_id);
-native pg_cache_unset_active();
-native bool:pg_cache_is_any_active();
-native bool:pg_cache_is_valid(PgCache:cache_id);
-
-native pg_cache_affected_rows();
-native pg_cache_insert_id();
-
-native pg_cache_get_query_exec_time(E_PG_EXECTIME_UNIT:unit = PG_MICROSECONDS);
-native pg_cache_get_query_string(destination[], max_len = sizeof(destination));
-
-
-// Forward declarations
-forward OnPgQueryError(errorid, const sqlstate[], const error[], const callback[], const query[], Pg:handle);
+forward OnPgError(Pg:handle, errorid, const sqlstate[], const error[], const callback[], const query[]);

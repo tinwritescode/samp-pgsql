@@ -1,12 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Pool, type PoolConfig, type QueryArrayResult } from "pg";
-import { CacheStore } from "./cache-store.ts";
-import {
-  escapePgIdentifier,
-  escapePgString,
-  formatPgQuery,
-} from "./formatter.ts";
 import type { Logger } from "./logger.ts";
 import {
   type AsyncEvent,
@@ -23,24 +17,33 @@ import {
   mapOidToFieldType,
   type OptionId,
   type OptionValue,
+  type ParameterizedQuery,
   type PgConnectionOptions,
   type PgErrorInfo,
   PgOptionType,
+  type QueryParam,
   type QueryResultBundle,
   type ResultFieldMeta,
   type ResultSet,
   sqlstateToErrno,
   sslModeSchema,
   type TxId,
+  unwrapQueryParams,
 } from "./types.ts";
 
 export interface PinnedTxClient {
-  query(sql: string): Promise<readonly ResultSet[]>;
+  query(
+    sql: string,
+    params?: readonly (string | number | boolean | null)[],
+  ): Promise<readonly ResultSet[]>;
   release(destroy?: boolean): void;
 }
 
 export interface QueryBackend {
-  query(sql: string): Promise<readonly ResultSet[]>;
+  query(
+    sql: string,
+    params?: readonly (string | number | boolean | null)[],
+  ): Promise<readonly ResultSet[]>;
   connect?(): Promise<PinnedTxClient>;
   ping(): Promise<void>;
   close(): Promise<void>;
@@ -75,7 +78,6 @@ function extractInsertId(
 function normalizePgResult(raw: QueryArrayResult<unknown[]>): ResultSet {
   const fields: ResultFieldMeta[] = (raw.fields ?? []).map((f) => ({
     name: f.name,
-    oid: f.dataTypeID,
     fieldType: mapOidToFieldType(f.dataTypeID),
   }));
 
@@ -91,11 +93,10 @@ function normalizePgResult(raw: QueryArrayResult<unknown[]>): ResultSet {
     }),
   );
 
-  const affectedRows = raw.rowCount ?? 0;
   return {
     fields,
     rows,
-    affectedRows,
+    affectedRows: raw.rowCount ?? 0,
     insertId: extractInsertId(raw.command ?? "", rows),
   };
 }
@@ -129,24 +130,23 @@ function createPgPoolBackend(
   };
 
   const pool = new Pool(poolConfig);
-
-  // Prevent unhandled error events from crashing the daemon process.
-  pool.on("error", () => {
-    // Surfaced on next query via pg_errno / OnPgQueryError.
-  });
+  pool.on("error", () => {});
 
   async function runArrayQuery(
     executor: {
       query<R extends unknown[]>(config: {
         text: string;
+        values?: (string | number | boolean | null)[];
         rowMode: "array";
         types: { getTypeParser: () => (val: string) => string };
       }): Promise<QueryArrayResult<R> | QueryArrayResult<R>[]>;
     },
     sql: string,
+    params?: readonly (string | number | boolean | null)[],
   ): Promise<readonly ResultSet[]> {
     const raw = await executor.query<unknown[]>({
       text: sql,
+      ...(params && params.length > 0 ? { values: [...params] } : {}),
       rowMode: "array",
       types: {
         getTypeParser: () => (val: string) => val,
@@ -159,14 +159,12 @@ function createPgPoolBackend(
   }
 
   return {
-    async query(sql: string): Promise<readonly ResultSet[]> {
-      return runArrayQuery(pool, sql);
-    },
+    query: (sql, params) => runArrayQuery(pool, sql, params),
     async connect(): Promise<PinnedTxClient> {
       const client = await pool.connect();
       let released = false;
       return {
-        query: (sql: string) => runArrayQuery(client, sql),
+        query: (sql, params) => runArrayQuery(client, sql, params),
         release(destroy = false) {
           if (released) return;
           released = true;
@@ -241,20 +239,20 @@ export function parseIniFile(content: string): Record<string, string> {
   return result;
 }
 
+const SAVEPOINT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+const DEFAULT_BATCH_RETRY_BACKOFF_MS = 15;
+
 interface HandleState {
   readonly id: HandleId;
   readonly backend: QueryBackend;
   readonly options: PgConnectionOptions;
   readonly createdAtMs: number;
-  serialQueue: Promise<void>;
+  readonly keyedQueues: Map<string, Promise<void>>;
   unprocessedQueries: number;
   totalQueries: number;
   lastError: PgErrorInfo | null;
   closed: boolean;
 }
-
-const SAVEPOINT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
-const DEFAULT_BATCH_RETRY_BACKOFF_MS = 15;
 
 interface TxState {
   readonly id: TxId;
@@ -271,7 +269,7 @@ interface BatchState {
   readonly isolation: number;
   readonly readOnly: boolean;
   readonly maxRetries: number;
-  readonly queries: string[];
+  readonly queries: ParameterizedQuery[];
 }
 
 export class PoolManager {
@@ -283,7 +281,6 @@ export class PoolManager {
   private readonly options = new Map<OptionId, PgConnectionOptions>();
   private readonly transactions = new Map<TxId, TxState>();
   private readonly batches = new Map<BatchId, BatchState>();
-  readonly cache = new CacheStore();
   private readonly emitEvent: (event: AsyncEvent) => void;
   private readonly backendFactory: BackendFactory;
   private readonly logger: Logger;
@@ -391,7 +388,7 @@ export class PoolManager {
       backend,
       options,
       createdAtMs: Date.now(),
-      serialQueue: Promise.resolve(),
+      keyedQueues: new Map(),
       unprocessedQueries: 0,
       totalQueries: 0,
       lastError: null,
@@ -493,6 +490,12 @@ export class PoolManager {
         value: cfg.application_name,
       });
     }
+    if (cfg.tx_timeout_ms) {
+      this.setOption(optId, PgOptionType.TX_TIMEOUT_MS, {
+        kind: "int",
+        value: Number.parseInt(cfg.tx_timeout_ms, 10),
+      });
+    }
 
     if (cfg.uri || cfg.url || cfg.database_url) {
       return this.connectUri(
@@ -522,13 +525,14 @@ export class PoolManager {
     if (!state) return false;
     state.closed = true;
 
-    // Roll back any open transactions pinned to this handle before closing pool.
     const openTxIds = [...this.transactions.values()]
       .filter((tx) => tx.handle.id === state.id)
       .map((tx) => tx.id);
     await Promise.all(openTxIds.map((txId) => this.txRollback(txId)));
 
-    await state.serialQueue.catch(() => {});
+    await Promise.all([...state.keyedQueues.values()].map((p) => p.catch(() => {})));
+    state.keyedQueues.clear();
+
     await state.backend.close();
     this.handles.delete(state.id);
     this.logger.info("pg_closed", { handleId: state.id });
@@ -565,27 +569,16 @@ export class PoolManager {
     if (!state) return "";
     const uptimeSec = Math.floor((Date.now() - state.createdAtMs) / 1000);
     const s = state.backend.stats();
-    return `Uptime: ${uptimeSec}  Connections: ${s.total}  Idle: ${s.idle}  Waiting: ${s.waiting}  Queries: ${state.totalQueries}  Queued: ${state.unprocessedQueries}`;
+    return `Uptime: ${uptimeSec}  Connections: ${s.total}  Idle: ${s.idle}  Waiting: ${s.waiting}  Queries: ${state.totalQueries}  Pending: ${state.unprocessedQueries}  ActiveQueues: ${state.keyedQueues.size}`;
   }
 
-  escapeString(input: string): string {
-    return escapePgString(input);
-  }
-
-  escapeIdentifier(input: string): string {
-    return escapePgIdentifier(input);
-  }
-
-  format(template: string, args: readonly CallbackArg[]): string {
-    return formatPgQuery(template, args);
-  }
-
-  private async runQueryInternal(
+  private async runPoolQuery(
     state: HandleState,
     sql: string,
+    params: readonly QueryParam[],
   ): Promise<QueryResultBundle> {
     const startNs = Bun.nanoseconds();
-    const results = await state.backend.query(sql);
+    const results = await state.backend.query(sql, unwrapQueryParams(params));
     const execTimeUs = Math.max(
       0,
       Math.floor((Bun.nanoseconds() - startNs) / 1000),
@@ -602,83 +595,60 @@ export class PoolManager {
     };
   }
 
-  /**
-   * Synchronous blocking query (`pg_query`), returns saved CacheId (or 0 if useCache=false / error).
-   */
-  async executeSyncQuery(params: {
+  async execSync(params: {
     readonly handleId: number;
-    readonly query: string;
-    readonly useCache: boolean;
-  }): Promise<number> {
+    readonly sql: string;
+    readonly params: readonly QueryParam[];
+  }): Promise<QueryResultBundle | null> {
     const state = this.getHandle(params.handleId);
-    if (!state) return 0;
+    if (!state) return null;
 
     try {
-      const bundle = await this.runQueryInternal(state, params.query);
-      if (!params.useCache) return 0;
-      const cacheId = this.cache.create(bundle, true);
-      this.cache.setActive(cacheId);
-      return cacheId;
+      return await this.runPoolQuery(state, params.sql, params.params);
     } catch (error) {
       state.lastError = extractPgError(error);
-      this.logger.warn("pg_sync_query_error", {
+      this.logger.warn("pg_exec_sync_error", {
         handleId: state.id,
         sqlstate: state.lastError.sqlstate,
         error: state.lastError.message,
       });
-      return 0;
+      return null;
     }
   }
 
-  async executeSyncQueryFile(params: {
-    readonly handleId: number;
-    readonly filePath: string;
-    readonly useCache: boolean;
-  }): Promise<number> {
-    const resolved = path.isAbsolute(params.filePath)
-      ? params.filePath
-      : path.resolve(this.workDir, params.filePath);
-    const sql = await readFile(resolved, "utf8");
-    return this.executeSyncQuery({
-      handleId: params.handleId,
-      query: sql,
-      useCache: params.useCache,
-    });
-  }
-
-  private async runAsyncWork(
+  private async runAsyncPoolWork(
     state: HandleState,
     params: {
       readonly amxId: number;
-      readonly query: string;
+      readonly sql: string;
+      readonly params: readonly QueryParam[];
       readonly callback: string;
       readonly args: readonly CallbackArg[];
     },
   ): Promise<void> {
     try {
-      const bundle = await this.runQueryInternal(state, params.query);
+      const bundle = await this.runPoolQuery(state, params.sql, params.params);
       if (params.callback.length > 0) {
-        const cacheId = this.cache.create(bundle, false);
         this.emitEvent({
           kind: "callback",
           amxId: params.amxId,
-          cacheId,
           callback: params.callback,
           args: params.args,
+          bundle,
         });
       }
     } catch (error) {
       const errInfo = extractPgError(error);
       state.lastError = errInfo;
       this.emitEvent({
-        kind: "query_error",
+        kind: "error",
         amxId: params.amxId,
+        handleId: state.id,
         errorCode: errInfo.code,
         sqlstate: errInfo.sqlstate,
         error: errInfo.message,
         callback: params.callback,
-        query: params.query,
-        handleId: state.id,
+        query: params.sql,
       });
     } finally {
       state.unprocessedQueries = Math.max(0, state.unprocessedQueries - 1);
@@ -686,34 +656,34 @@ export class PoolManager {
   }
 
   /**
-   * Threaded FIFO sequential query (`pg_tquery`): guarantees execution order per handle,
-   * matching pBlueG's `mysql_tquery` contract.
+   * Default async execution (`pg_exec`): runs immediately across the connection pool.
    */
-  enqueueTQuery(params: {
+  exec(params: {
     readonly handleId: number;
     readonly amxId: number;
-    readonly query: string;
+    readonly sql: string;
+    readonly params: readonly QueryParam[];
     readonly callback: string;
     readonly args: readonly CallbackArg[];
   }): boolean {
     const state = this.getHandle(params.handleId);
     if (!state) return false;
     state.unprocessedQueries += 1;
-
-    state.serialQueue = state.serialQueue
-      .catch(() => {})
-      .then(() => this.runAsyncWork(state, params));
+    void this.runAsyncPoolWork(state, params);
     return true;
   }
 
   /**
-   * Parallel pool query (`pg_pquery`): executes immediately against the connection pool,
-   * matching pBlueG's `mysql_pquery` contract.
+   * Keyed ordered async execution (`pg_exec_ordered`): preserves strict FIFO ordering
+   * for queries sharing the same `queueKey` (e.g. "player:42"), while different keys
+   * run concurrently across the pool.
    */
-  enqueuePQuery(params: {
+  execOrdered(params: {
     readonly handleId: number;
     readonly amxId: number;
-    readonly query: string;
+    readonly queueKey: string;
+    readonly sql: string;
+    readonly params: readonly QueryParam[];
     readonly callback: string;
     readonly args: readonly CallbackArg[];
   }): boolean {
@@ -721,53 +691,18 @@ export class PoolManager {
     if (!state) return false;
     state.unprocessedQueries += 1;
 
-    void this.runAsyncWork(state, params);
-    return true;
-  }
-
-  enqueueTQueryFile(params: {
-    readonly handleId: number;
-    readonly amxId: number;
-    readonly filePath: string;
-    readonly callback: string;
-    readonly args: readonly CallbackArg[];
-  }): boolean {
-    const state = this.getHandle(params.handleId);
-    if (!state) return false;
-    state.unprocessedQueries += 1;
-
-    const resolved = path.isAbsolute(params.filePath)
-      ? params.filePath
-      : path.resolve(this.workDir, params.filePath);
-
-    state.serialQueue = state.serialQueue
+    const key = params.queueKey || "__global__";
+    const prev = state.keyedQueues.get(key) ?? Promise.resolve();
+    const next = prev
       .catch(() => {})
-      .then(async () => {
-        try {
-          const sql = await readFile(resolved, "utf8");
-          await this.runAsyncWork(state, {
-            amxId: params.amxId,
-            query: sql,
-            callback: params.callback,
-            args: params.args,
-          });
-        } catch (error) {
-          const errInfo = extractPgError(error);
-          state.lastError = errInfo;
-          this.emitEvent({
-            kind: "query_error",
-            amxId: params.amxId,
-            errorCode: errInfo.code,
-            sqlstate: errInfo.sqlstate,
-            error: errInfo.message,
-            callback: params.callback,
-            query: `[file:${params.filePath}]`,
-            handleId: state.id,
-          });
-          state.unprocessedQueries = Math.max(0, state.unprocessedQueries - 1);
-        }
-      });
+      .then(() => this.runAsyncPoolWork(state, params));
 
+    state.keyedQueues.set(key, next);
+    void next.finally(() => {
+      if (state.keyedQueues.get(key) === next) {
+        state.keyedQueues.delete(key);
+      }
+    });
     return true;
   }
 
@@ -780,7 +715,7 @@ export class PoolManager {
       return state.backend.connect();
     }
     return {
-      query: (sql: string) => state.backend.query(sql),
+      query: (sql, params) => state.backend.query(sql, params),
       release: () => {},
     };
   }
@@ -822,9 +757,10 @@ export class PoolManager {
   private async runClientQuery(
     tx: TxState,
     sql: string,
+    params: readonly QueryParam[],
   ): Promise<QueryResultBundle> {
     const startNs = Bun.nanoseconds();
-    const results = await tx.client.query(sql);
+    const results = await tx.client.query(sql, unwrapQueryParams(params));
     const execTimeUs = Math.max(
       0,
       Math.floor((Bun.nanoseconds() - startNs) / 1000),
@@ -874,11 +810,6 @@ export class PoolManager {
     } catch (error) {
       if (client) client.release(true);
       state.lastError = extractPgError(error);
-      this.logger.warn("pg_tx_begin_failed", {
-        handleId: state.id,
-        sqlstate: state.lastError.sqlstate,
-        error: state.lastError.message,
-      });
       return 0;
     }
   }
@@ -887,41 +818,33 @@ export class PoolManager {
     return this.getActiveTx(txId) !== null;
   }
 
-  async txQuery(params: {
+  async txExecSync(params: {
     readonly txId: number;
-    readonly query: string;
-    readonly useCache: boolean;
-  }): Promise<number> {
+    readonly sql: string;
+    readonly params: readonly QueryParam[];
+  }): Promise<QueryResultBundle | null> {
     const tx = this.getActiveTx(params.txId);
-    if (!tx) return 0;
+    if (!tx) return null;
     this.resetTxWatchdog(tx);
 
-    // Wait for any previously queued async tx_tquery to preserve strict order.
     await tx.serialQueue.catch(() => {});
-    if (!tx.active) return 0;
+    if (!tx.active) return null;
 
     try {
-      const bundle = await this.runClientQuery(tx, params.query);
+      const bundle = await this.runClientQuery(tx, params.sql, params.params);
       this.resetTxWatchdog(tx);
-      if (!params.useCache) return 0;
-      const cacheId = this.cache.create(bundle, true);
-      this.cache.setActive(cacheId);
-      return cacheId;
+      return bundle;
     } catch (error) {
       tx.handle.lastError = extractPgError(error);
-      this.logger.warn("pg_tx_sync_query_error", {
-        txId: tx.id,
-        sqlstate: tx.handle.lastError.sqlstate,
-        error: tx.handle.lastError.message,
-      });
-      return 0;
+      return null;
     }
   }
 
-  txTQuery(params: {
+  txExec(params: {
     readonly txId: number;
     readonly amxId: number;
-    readonly query: string;
+    readonly sql: string;
+    readonly params: readonly QueryParam[];
     readonly callback: string;
     readonly args: readonly CallbackArg[];
   }): boolean {
@@ -935,30 +858,33 @@ export class PoolManager {
       .then(async () => {
         try {
           if (!tx.active) return;
-          const bundle = await this.runClientQuery(tx, params.query);
+          const bundle = await this.runClientQuery(
+            tx,
+            params.sql,
+            params.params,
+          );
           this.resetTxWatchdog(tx);
           if (params.callback.length > 0) {
-            const cacheId = this.cache.create(bundle, false);
             this.emitEvent({
               kind: "callback",
               amxId: params.amxId,
-              cacheId,
               callback: params.callback,
               args: params.args,
+              bundle,
             });
           }
         } catch (error) {
           const errInfo = extractPgError(error);
           tx.handle.lastError = errInfo;
           this.emitEvent({
-            kind: "query_error",
+            kind: "error",
             amxId: params.amxId,
+            handleId: tx.handle.id,
             errorCode: errInfo.code,
             sqlstate: errInfo.sqlstate,
             error: errInfo.message,
             callback: params.callback,
-            query: params.query,
-            handleId: tx.handle.id,
+            query: params.sql,
           });
         } finally {
           tx.handle.unprocessedQueries = Math.max(
@@ -1029,15 +955,14 @@ export class PoolManager {
 
       let destroyClient = false;
       try {
-        const bundle = await this.runClientQuery(tx, "COMMIT");
+        const bundle = await this.runClientQuery(tx, "COMMIT", []);
         if (params.callback.length > 0) {
-          const cacheId = this.cache.create(bundle, false);
           this.emitEvent({
             kind: "callback",
             amxId: params.amxId,
-            cacheId,
             callback: params.callback,
             args: params.args,
+            bundle,
           });
         }
         return true;
@@ -1051,14 +976,14 @@ export class PoolManager {
         }
         if (params.callback.length > 0) {
           this.emitEvent({
-            kind: "query_error",
+            kind: "error",
             amxId: params.amxId,
+            handleId: tx.handle.id,
             errorCode: errInfo.code,
             sqlstate: errInfo.sqlstate,
             error: errInfo.message,
             callback: params.callback,
             query: "COMMIT",
-            handleId: tx.handle.id,
           });
         }
         return false;
@@ -1127,7 +1052,10 @@ export class PoolManager {
       throw new Error("batch id space exhausted");
     }
 
-    const clampedRetries = Math.min(Math.max(Math.trunc(params.maxRetries), 1), 10);
+    const clampedRetries = Math.min(
+      Math.max(Math.trunc(params.maxRetries), 1),
+      10,
+    );
     this.batches.set(rawId, {
       id: rawId,
       handleId: state.id,
@@ -1139,11 +1067,15 @@ export class PoolManager {
     return rawId;
   }
 
-  batchAdd(batchId: number, query: string): number {
+  batchAdd(
+    batchId: number,
+    sql: string,
+    params: readonly QueryParam[],
+  ): number {
     if (!isBatchId(batchId)) return 0;
     const batch = this.batches.get(batchId);
     if (!batch) return 0;
-    batch.queries.push(query);
+    batch.queries.push({ sql, params });
     return batch.queries.length;
   }
 
@@ -1169,12 +1101,17 @@ export class PoolManager {
       let destroyClient = false;
       let begun = false;
       try {
-        await client.query(this.buildBeginSql(batch.isolation, batch.readOnly));
+        await client.query(
+          this.buildBeginSql(batch.isolation, batch.readOnly),
+        );
         begun = true;
 
         const allResults: ResultSet[] = [];
-        for (const sql of batch.queries) {
-          const res = await client.query(sql);
+        for (const item of batch.queries) {
+          const res = await client.query(
+            item.sql,
+            unwrapQueryParams(item.params),
+          );
           state.totalQueries += 1;
           if (res.length > 0) {
             allResults.push(...res);
@@ -1197,7 +1134,7 @@ export class PoolManager {
           Math.floor((Bun.nanoseconds() - startNs) / 1000),
         );
         return {
-          query: batch.queries.join(";\n"),
+          query: batch.queries.map((q) => q.sql).join(";\n"),
           execTimeUs,
           results:
             allResults.length > 0
@@ -1256,27 +1193,26 @@ export class PoolManager {
       try {
         const bundle = await this.runBatchAttempts(state, batch);
         if (params.callback.length > 0) {
-          const cacheId = this.cache.create(bundle, false);
           this.emitEvent({
             kind: "callback",
             amxId: params.amxId,
-            cacheId,
             callback: params.callback,
             args: params.args,
+            bundle,
           });
         }
       } catch (error) {
         const errInfo = extractPgError(error);
         state.lastError = errInfo;
         this.emitEvent({
-          kind: "query_error",
+          kind: "error",
           amxId: params.amxId,
+          handleId: state.id,
           errorCode: errInfo.code,
           sqlstate: errInfo.sqlstate,
           error: errInfo.message,
           callback: params.callback,
-          query: batch.queries.join(";\n"),
-          handleId: state.id,
+          query: batch.queries.map((q) => q.sql).join(";\n"),
         });
       } finally {
         state.unprocessedQueries = Math.max(0, state.unprocessedQueries - 1);
@@ -1286,24 +1222,20 @@ export class PoolManager {
     return true;
   }
 
-  async batchExecSync(batchId: number, useCache: boolean): Promise<number> {
-    if (!isBatchId(batchId)) return 0;
+  async batchExecSync(batchId: number): Promise<QueryResultBundle | null> {
+    if (!isBatchId(batchId)) return null;
     const batch = this.batches.get(batchId);
-    if (!batch) return 0;
+    if (!batch) return null;
     const state = this.getHandle(batch.handleId);
-    if (!state) return 0;
+    if (!state) return null;
 
     this.batches.delete(batchId);
 
     try {
-      const bundle = await this.runBatchAttempts(state, batch);
-      if (!useCache) return 0;
-      const cacheId = this.cache.create(bundle, true);
-      this.cache.setActive(cacheId);
-      return cacheId;
+      return await this.runBatchAttempts(state, batch);
     } catch (error) {
       state.lastError = extractPgError(error);
-      return 0;
+      return null;
     }
   }
 }

@@ -15,12 +15,14 @@ public OnGameModeInit()
         return 1;
     }
 
-    pg_tquery(g_DB,
+    pg_exec_raw(g_DB,
         "CREATE TABLE IF NOT EXISTS players (" \
         "  id SERIAL PRIMARY KEY," \
         "  name VARCHAR(24) UNIQUE NOT NULL," \
         "  cash INTEGER NOT NULL DEFAULT 500," \
-        "  health REAL NOT NULL DEFAULT 100.0" \
+        "  health REAL NOT NULL DEFAULT 100.0," \
+        "  is_vip BOOLEAN NOT NULL DEFAULT FALSE," \
+        "  bio TEXT" \
         ");"
     );
     return 1;
@@ -34,58 +36,64 @@ public OnGameModeExit()
 
 public OnPlayerConnect(playerid)
 {
-    new name[MAX_PLAYER_NAME + 1], query[256];
+    new name[MAX_PLAYER_NAME + 1], queueKey[24];
     GetPlayerName(playerid, name, sizeof(name));
+    format(queueKey, sizeof(queueKey), "player:%d", playerid);
 
-    pg_format(g_DB, query, sizeof(query),
-        "SELECT id, cash, health FROM players WHERE name = '%e' LIMIT 1",
-        name
+    // Parameterized statement ($1) + keyed FIFO queue per player (other players stay parallel!)
+    new PgStmt:q = pg_stmt(g_DB,
+        "SELECT id, cash, health, is_vip, bio FROM players WHERE name = $1 LIMIT 1"
     );
-    pg_tquery(g_DB, query, "OnAccountLoaded", "d", playerid);
+    pg_bind_str(q, name);
+    pg_exec_ordered(q, queueKey, "OnAccountLoaded", "d", playerid);
     return 1;
 }
 
-forward OnAccountLoaded(playerid);
-public OnAccountLoaded(playerid)
+forward OnAccountLoaded(PgResult:res, playerid);
+public OnAccountLoaded(PgResult:res, playerid)
 {
     if (!IsPlayerConnected(playerid)) return 1;
 
-    if (pg_cache_num_rows() > 0)
+    if (pg_rows(res) > 0)
     {
-        new id, cash, Float:hp;
-        pg_cache_get_value_name_int(0, "id", id);
-        pg_cache_get_value_name_int(0, "cash", cash);
-        pg_cache_get_value_name_float(0, "health", hp);
+        // One-line unpack (0 IPC roundtrips!)
+        new id, cash, Float:hp, bool:isVip;
+        pg_scan_cols(res, 0, "id:d, cash:d, health:f, is_vip:b", id, cash, hp, isVip);
+
+        // Direct getter with fallback when column is NULL
+        new bio[64];
+        pg_str(res, 0, "bio", bio, sizeof(bio), "No bio");
 
         GivePlayerMoney(playerid, cash);
         SetPlayerHealth(playerid, hp);
-        printf("[PG] Loaded account #%d (cash=%d, hp=%.1f)", id, cash, hp);
+        printf("[PG] Loaded #%d (cash=%d, hp=%.1f, vip=%d, bio=%s)", id, cash, hp, isVip, bio);
     }
     else
     {
-        new name[MAX_PLAYER_NAME + 1], query[256];
+        new name[MAX_PLAYER_NAME + 1], queueKey[24];
         GetPlayerName(playerid, name, sizeof(name));
+        format(queueKey, sizeof(queueKey), "player:%d", playerid);
 
-        // Use RETURNING id so pg_cache_insert_id() returns the new SERIAL id!
-        pg_format(g_DB, query, sizeof(query),
-            "INSERT INTO players (name) VALUES ('%e') RETURNING id",
-            name
+        new PgStmt:q = pg_stmt(g_DB,
+            "INSERT INTO players (name, cash) VALUES ($1, $2) RETURNING id"
         );
-        pg_tquery(g_DB, query, "OnAccountCreated", "d", playerid);
+        pg_bind_str(q, name);
+        pg_bind_int(q, 500);
+        pg_exec_ordered(q, queueKey, "OnAccountCreated", "d", playerid);
     }
     return 1;
 }
 
-forward OnAccountCreated(playerid);
-public OnAccountCreated(playerid)
+forward OnAccountCreated(PgResult:res, playerid);
+public OnAccountCreated(PgResult:res, playerid)
 {
-    printf("[PG] Created account #%d for playerid=%d", pg_cache_insert_id(), playerid);
+    printf("[PG] Created account #%d for playerid=%d", pg_insert_id(res), playerid);
     return 1;
 }
 
-public OnPgQueryError(errorid, const sqlstate[], const error[], const callback[], const query[], Pg:handle)
+public OnPgError(Pg:handle, errorid, const sqlstate[], const error[], const callback[], const query[])
 {
-    printf("[PG ERROR] code=%d sqlstate=%s cb=%s err=%s | query=%s",
-        errorid, sqlstate, callback, error, query);
+    printf("[PG ERROR] handle=%d code=%d sqlstate=%s cb=%s err=%s | query=%s",
+        _:handle, errorid, sqlstate, callback, error, query);
     return 1;
 }

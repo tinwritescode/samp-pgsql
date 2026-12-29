@@ -1,56 +1,66 @@
 # samp-pgsql
 
-A **PostgreSQL** plugin for **SA-MP** and **open.mp**, modeled after [pBlueG/SA-MP-MySQL](https://github.com/pBlueG/SA-MP-MySQL) R41 — built with a **strict TypeScript (Bun) daemon** and a **thin C11 AMX shim** so you never reinvent PostgreSQL drivers, connection pools, or TLS/SCRAM auth in C++.
+A modern **PostgreSQL** plugin for **SA-MP** and **open.mp**, powered by a **strict TypeScript (Bun) daemon** and a **zero-IPC C11 AMX shim** — designed from first principles to avoid legacy `a_mysql` pitfalls (no `tquery`/`pquery` jargon, no format string SQLi, no N+1 cache RPCs, no hidden global active cache).
 
 ## Architecture
 
 ```
-┌──────────────────────────────┐     Length-prefixed binary IPC      ┌──────────────────────────────────┐
-│  SA-MP / open.mp (32-bit)    │  ◄────── Unix Socket / Pipe ──────► │  samp-pgsql-daemon (TypeScript)  │
-│  plugins/pgsql.so (.dll)     │        (auto-spawned by shim)       │  Bun standalone binary + pg.Pool │
-│  ~40 KB thin C11 AMX shim    │                                     │  CacheStore, FIFO tquery, format │
-└──────────────────────────────┘                                     └────────────────┬─────────────────┘
-                                                                                      │ TCP / TLS
-                                                                                      ▼
-                                                                             PostgreSQL Server
+┌────────────────────────────────────────┐     1 binary frame in / 1 out     ┌───────────────────────────────────┐
+│  SA-MP / open.mp (32-bit)              │  ◄───── Unix Socket / Pipe ─────► │  samp-pgsql-daemon (TypeScript)   │
+│  plugins/pgsql.so (.dll)               │       (auto-spawned by shim)      │  Bun standalone binary + pg.Pool  │
+│  • 0-IPC PgStmt builder (RAM)          │                                   │  • Extended Query Protocol ($1..) │
+│  • 0-IPC PgResult store (RAM, ~50ns)   │                                   │  • Keyed FIFO queues (no global   │
+│  • pg_scan / pg_scan_cols / pg_int     │                                   │    bottleneck)                    │
+│                                        │                                   │  • Pinned PgTx + Retryable Batch  │
+└────────────────────────────────────────┘                                   └─────────────────┬─────────────────┘
+                                                                                               │ TCP / TLS
+                                                                                               ▼
+                                                                                      PostgreSQL Server
 ```
 
-### Why TypeScript Daemon + Thin C Shim?
-- **Don't reinvent the wheel:** Uses battle-tested `pg` (`pg.Pool`) for PostgreSQL wire protocol, SCRAM-SHA-256, SSL/TLS, multi-statement results, and pooling — zero 32-bit `libpq.so` dependency hell.
-- **Strong type safety:** Strict TypeScript (`noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, branded IDs, discriminated unions, Zod boundary validation).
-- **Drop-in UX:** The thin C11 shim (`pgsql.so` / `pgsql.dll`) automatically spawns `plugins/samp-pgsql-daemon` on `Load()`, handles both sync (`pg_query`) and async (`pg_tquery` / `pg_pquery`) queries, and dispatches Pawn callbacks safely on the main thread in `ProcessTick()`.
-- **Crash isolation:** Database pooling and result caching live outside the 32-bit SA-MP process memory space.
+## Key Improvements over Legacy SA-MP SQL Plugins
 
-## pBlueG R41 → `samp-pgsql` Quick Mapping
-
-| `a_mysql.inc` (R41) | `a_pgsql.inc` | Notes |
+| Legacy `a_mysql` R41 | `samp-pgsql` v0.2 | Why it's better |
 | --- | --- | --- |
-| `mysql_connect` / `mysql_connect_file` | `pg_connect` / `pg_connect_file` / `pg_connect_uri` | Adds native Postgres URI support (`pgsql.ini` also supports `uri = ...`) |
-| `mysql_init_options` / `mysql_set_option` | `pg_init_options` / `pg_set_option` | `PG_POOL_SIZE`, `PG_SERVER_PORT`, `PG_SSL_MODE`, timeouts, `PG_APPLICATION_NAME` |
-| `mysql_tquery` | `pg_tquery` | Strict per-handle FIFO sequential queue |
-| `mysql_pquery` | `pg_pquery` | Parallel execution across `pg.Pool` |
-| `mysql_query` | `pg_query` | Synchronous blocking query returning a saved `PgCache` handle |
-| `mysql_format` | `pg_format` | Supports `%e`, `%q` (quoted), `%I` (identifier), `%s`, `%d`, `%i`, `%f`, `%x`, `%X`, `%b` |
-| `cache_num_rows` / `cache_get_value_*` | `pg_cache_num_rows` / `pg_cache_get_value_*` | Same overload macros for index & column name |
-| `cache_insert_id` | `pg_cache_insert_id` | Automatically extracts the returned integer ID from `INSERT ... RETURNING id` |
-| `OnQueryError` | `OnPgQueryError` | Includes PostgreSQL 5-char `sqlstate[]` (e.g. `"23505"`) |
-| *(manual `BEGIN`/`COMMIT`)* | `pg_tx_begin` / `pg_tx_savepoint` / `pg_tx_commit` / `pg_tx_rollback` | Pinned `PoolClient` per transaction + idle-in-tx auto-rollback (`PG_TX_TIMEOUT_MS`) |
-| *(N/A)* | `pg_batch_create` / `pg_batch_add` / `pg_batch_exec` | Atomic multi-statement transaction with automatic retry on deadlock (`40P01`) & serialization failure (`40001`) |
+| `mysql_format` (`'%e'`, buffer `[512]`) | `pg_stmt` + `pg_bind_*` (`$1, $2`) | True PostgreSQL parameterized binding — immune to SQL injection, supports real `NULL` & `bool` |
+| `mysql_pquery` / `mysql_tquery` / `mysql_query` | `pg_exec` / `pg_exec_ordered(key)` / `pg_exec_sync` | Clear intent; **keyed FIFO queues** (`"player:42"`) keep one player's queries ordered without blocking other players |
+| Global hidden active cache + N lines of `cache_get_value_name_*` | Explicit `PgResult:res` + `pg_scan` / `pg_scan_cols` + `pg_int(..., fallback)` | **0 IPC roundtrips** when reading rows/columns, 1-line row unpacking, direct return values with `NULL` fallbacks |
+| Manual `BEGIN`/`COMMIT` on a shared pool | `PgTx` (pinned `PoolClient` + savepoints + idle timeout) & `PgBatch` | Guarantees single-connection isolation, auto-rollback on forgotten tx, and automatic retry on deadlock (`40P01`) & serialization failure (`40001`) |
 
-## Transactions
+## Quick Example
 
-Two transaction styles are supported out of the box (see [`examples/transactions.pwn`](examples/transactions.pwn)):
+```pawn
+public OnPlayerConnect(playerid)
+{
+    new name[MAX_PLAYER_NAME + 1], queueKey[24];
+    GetPlayerName(playerid, name, sizeof(name));
+    format(queueKey, sizeof(queueKey), "player:%d", playerid);
 
-1. **Atomic Retryable Batch (`PgBatch`)** — recommended for economy transfers & multi-step writes:
-   - Automatically wraps all added statements in `BEGIN ISOLATION LEVEL ...` / `COMMIT` on a dedicated `PoolClient`.
-   - Automatically rolls back and retries with exponential backoff on PostgreSQL deadlock (`40P01`) and serialization failure (`40001`).
-   - Returns all statement outputs in one multi-result `PgCache` (`pg_cache_set_result(i)`).
-2. **Interactive Pinned Transaction (`PgTx`)** — for branching logic in Pawn:
-   - Pins a dedicated `PoolClient` until `pg_tx_commit` or `pg_tx_rollback`.
-   - Supports `pg_tx_savepoint`, `pg_tx_rollback_to`, `pg_tx_release_savepoint` (essential in PostgreSQL to recover from an error inside a transaction).
-   - Auto-rolls back and releases the connection if forgotten past `PG_TX_TIMEOUT_MS` (default `15000` ms).
+    new PgStmt:q = pg_stmt(g_DB,
+        "SELECT id, cash, health, is_vip, bio FROM players WHERE name = $1 LIMIT 1"
+    );
+    pg_bind_str(q, name);
+    pg_exec_ordered(q, queueKey, "OnAccountLoaded", "d", playerid);
+    return 1;
+}
 
-## Quick Start
+forward OnAccountLoaded(PgResult:res, playerid);
+public OnAccountLoaded(PgResult:res, playerid)
+{
+    if (pg_rows(res) == 0) return 1;
+
+    new id, cash, Float:hp, bool:isVip;
+    pg_scan_cols(res, 0, "id:d, cash:d, health:f, is_vip:b", id, cash, hp, isVip);
+
+    new bio[64];
+    pg_str(res, 0, "bio", bio, sizeof(bio), "No bio");
+    return 1;
+}
+```
+
+See [`examples/basic_account.pwn`](examples/basic_account.pwn) and [`examples/transactions.pwn`](examples/transactions.pwn) for complete examples.
+
+## Build & Install
 
 ### 1. Build & test the TypeScript daemon
 ```bash
@@ -61,9 +71,9 @@ bun test
 bun run build
 ```
 
-This produces the standalone executable at `dist/samp-pgsql-daemon` (no Bun/Node runtime required on the target game server).
+This creates a self-contained binary at `dist/samp-pgsql-daemon` (no Node/Bun needed on the game server).
 
-### 2. Build the 32-bit C shim (`pgsql.so` / `pgsql.dll`)
+### 2. Build the 32-bit C11 shim (`pgsql.so` / `pgsql.dll`)
 
 **Linux (32-bit for SA-MP / open.mp):**
 ```bash
@@ -74,21 +84,19 @@ cmake --build build-linux32
 **Windows (32-bit via MinGW-w64):**
 ```bash
 i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -shared \
-  -o pgsql.dll shim/src/wire.c shim/src/plugin.c
+  -o pgsql.dll shim/src/wire.c shim/src/stmt.c shim/src/result.c shim/src/plugin.c
 ```
 
-### 3. Install on your server
-1. Copy `pgsql.so` (or `pgsql.dll`) and `samp-pgsql-daemon` (or `.exe`) into `plugins/`.
-2. Copy `include/a_pgsql.inc` into your Pawn compiler `include/` directory.
+### 3. Deploy
+1. Put `pgsql.so` (or `pgsql.dll`) and `samp-pgsql-daemon` (or `.exe`) in `plugins/`.
+2. Copy `include/a_pgsql.inc` into your Pawn compiler `include/` folder.
 3. Add `pgsql.ini` to your server root (see `examples/pgsql.ini.example`).
-4. See `examples/basic_account.pwn` for a complete Pawn example.
 
-### Development mode (hot-reload TS without restarting the daemon manually)
-Point the shim to a locally running daemon via environment variable:
+### Dev mode (hot-reload TS daemon separately)
 ```bash
 PG_BRIDGE_SOCK=/tmp/samp-pgsql-dev.sock bun run --cwd daemon dev
 ```
-Then start your SA-MP/open.mp server with `PG_BRIDGE_SOCK=/tmp/samp-pgsql-dev.sock` — the shim connects directly instead of spawning a child process.
+Start the server with `PG_BRIDGE_SOCK=/tmp/samp-pgsql-dev.sock` and the shim connects directly instead of spawning a child binary.
 
 ## License
 

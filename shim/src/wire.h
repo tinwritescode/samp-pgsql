@@ -20,45 +20,13 @@ enum PgWireOpcode {
     OP_SQLSTATE = 0x0B,
     OP_STAT = 0x0C,
 
-    OP_ESCAPE_STRING = 0x10,
-    OP_ESCAPE_IDENTIFIER = 0x11,
-    OP_FORMAT = 0x12,
-
-    OP_TQUERY = 0x20,
-    OP_PQUERY = 0x21,
-    OP_QUERY = 0x22,
-    OP_TQUERY_FILE = 0x23,
-    OP_QUERY_FILE = 0x24,
-
-    OP_CACHE_GET_ROW_COUNT = 0x30,
-    OP_CACHE_GET_FIELD_COUNT = 0x31,
-    OP_CACHE_GET_RESULT_COUNT = 0x32,
-    OP_CACHE_GET_FIELD_NAME = 0x33,
-    OP_CACHE_GET_FIELD_TYPE = 0x34,
-    OP_CACHE_SET_RESULT = 0x35,
-    OP_CACHE_GET_VALUE_INDEX = 0x36,
-    OP_CACHE_GET_VALUE_INDEX_INT = 0x37,
-    OP_CACHE_GET_VALUE_INDEX_FLOAT = 0x38,
-    OP_CACHE_IS_VALUE_INDEX_NULL = 0x39,
-    OP_CACHE_GET_VALUE_NAME = 0x3A,
-    OP_CACHE_GET_VALUE_NAME_INT = 0x3B,
-    OP_CACHE_GET_VALUE_NAME_FLOAT = 0x3C,
-    OP_CACHE_IS_VALUE_NAME_NULL = 0x3D,
-    OP_CACHE_SAVE = 0x3E,
-    OP_CACHE_DELETE = 0x3F,
-    OP_CACHE_SET_ACTIVE = 0x40,
-    OP_CACHE_UNSET_ACTIVE = 0x41,
-    OP_CACHE_IS_ANY_ACTIVE = 0x42,
-    OP_CACHE_IS_VALID = 0x43,
-    OP_CACHE_AFFECTED_ROWS = 0x44,
-    OP_CACHE_INSERT_ID = 0x45,
-    OP_CACHE_GET_EXEC_TIME = 0x46,
-    OP_CACHE_GET_QUERY_STRING = 0x47,
-    OP_CACHE_COMPLETE_CALLBACK = 0x48,
+    OP_EXEC = 0x20,
+    OP_EXEC_ORDERED = 0x21,
+    OP_EXEC_SYNC = 0x22,
 
     OP_TX_BEGIN = 0x50,
-    OP_TX_QUERY = 0x51,
-    OP_TX_TQUERY = 0x52,
+    OP_TX_EXEC_SYNC = 0x51,
+    OP_TX_EXEC = 0x52,
     OP_TX_COMMIT = 0x53,
     OP_TX_ROLLBACK = 0x54,
     OP_TX_IS_ACTIVE = 0x55,
@@ -73,18 +41,26 @@ enum PgWireOpcode {
     OP_BATCH_DISCARD = 0x64,
 
     OP_RES_INT = 0x80,
-    OP_RES_FLOAT = 0x81,
     OP_RES_STRING = 0x82,
     OP_RES_ERROR = 0x83,
+    OP_RES_RESULT = 0x84,
 
     OP_EVT_CALLBACK = 0xE0,
-    OP_EVT_QUERY_ERROR = 0xE1
+    OP_EVT_ERROR = 0xE1
 };
 
 enum PgArgTag {
     ARG_INT = 1,
     ARG_FLOAT = 2,
     ARG_STRING = 3
+};
+
+enum PgParamTag {
+    PARAM_NULL = 0,
+    PARAM_INT = 1,
+    PARAM_FLOAT = 2,
+    PARAM_BOOL = 3,
+    PARAM_STRING = 4
 };
 
 typedef struct {
@@ -122,28 +98,13 @@ uint16_t wire_read_u16(WireReader *r);
 uint32_t wire_read_u32(WireReader *r);
 int32_t wire_read_i32(WireReader *r);
 float wire_read_f32(WireReader *r);
-/* Allocates NUL-terminated copy; caller must free(). */
 char *wire_read_str_dup(WireReader *r);
 
 PgIpcClient *ipc_create(void);
 void ipc_destroy(PgIpcClient *client);
-
-/*
- * Connects to PG_BRIDGE_SOCK (or spawns samp-pgsql-daemon automatically).
- * Returns true on success.
- */
 bool ipc_connect_or_spawn(PgIpcClient *client);
-
-/*
- * Sends a framed request and blocks until its matching requestId response arrives.
- * Any interleaved async events (requestId == 0) are queued for ipc_pop_event().
- */
 bool ipc_rpc(PgIpcClient *client, uint8_t opcode, const WireWriter *body, WireFrame *out_resp);
-
-/* Non-blocking drain of socket into internal event queue (call from ProcessTick). */
 void ipc_poll(PgIpcClient *client);
-
-/* Pops next queued async event frame (caller must free(out_evt->payload)). */
 bool ipc_pop_event(PgIpcClient *client, WireFrame *out_evt);
 
 #endif /* SAMP_PGSQL_WIRE_H */

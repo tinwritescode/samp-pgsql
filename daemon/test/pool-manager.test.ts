@@ -15,22 +15,24 @@ import {
   type ResultSet,
 } from "../src/types.ts";
 
-describe("PoolManager", () => {
-  test("pg_tquery preserves strict FIFO order while pg_pquery runs in parallel", async () => {
+describe("PoolManager v2", () => {
+  test("pg_exec_ordered preserves FIFO per queueKey while different keys run concurrently", async () => {
     const order: string[] = [];
     const events: AsyncEvent[] = [];
 
     const factory: BackendFactory = () => ({
-      async query(sql: string): Promise<readonly ResultSet[]> {
-        if (sql === "SLOW_1") {
-          await Bun.sleep(35);
-        } else if (sql === "FAST_2") {
+      async query(sql: string, params): Promise<readonly ResultSet[]> {
+        if (sql === "P1_SLOW") {
+          await Bun.sleep(45);
+        } else if (sql === "P1_FAST") {
+          await Bun.sleep(5);
+        } else if (sql === "P2_FAST") {
           await Bun.sleep(5);
         }
-        order.push(sql);
+        order.push(`${sql}:${JSON.stringify(params ?? [])}`);
         return [
           {
-            fields: [{ name: "q", oid: 25, fieldType: PgFieldType.TEXT }],
+            fields: [{ name: "q", fieldType: PgFieldType.TEXT }],
             rows: [[sql]],
             affectedRows: 1,
             insertId: 0,
@@ -39,7 +41,7 @@ describe("PoolManager", () => {
       },
       async ping() {},
       async close() {},
-      stats: () => ({ total: 2, idle: 1, waiting: 0 }),
+      stats: () => ({ total: 4, idle: 2, waiting: 0 }),
     });
 
     const mgr = new PoolManager({
@@ -56,60 +58,58 @@ describe("PoolManager", () => {
       optionId: 0,
     });
 
-    // tquery: SLOW_1 must finish BEFORE FAST_2 starts
-    mgr.enqueueTQuery({
+    // Player 1 queues two queries: P1_SLOW then P1_FAST -> must run in order.
+    // Player 2 queues P2_FAST on a different key -> must NOT be blocked by Player 1!
+    mgr.execOrdered({
       handleId: handle,
       amxId: 1,
-      query: "SLOW_1",
+      queueKey: "player:1",
+      sql: "P1_SLOW",
+      params: [{ kind: "int", value: 1 }],
       callback: "OnDone",
-      args: [{ kind: "int", value: 1 }],
+      args: [],
     });
-    mgr.enqueueTQuery({
+    mgr.execOrdered({
       handleId: handle,
       amxId: 1,
-      query: "FAST_2",
+      queueKey: "player:1",
+      sql: "P1_FAST",
+      params: [{ kind: "string", value: "O'Brien" }],
       callback: "OnDone",
-      args: [{ kind: "int", value: 2 }],
+      args: [],
     });
-    expect(mgr.unprocessedQueries(handle)).toBe(2);
+    mgr.execOrdered({
+      handleId: handle,
+      amxId: 1,
+      queueKey: "player:2",
+      sql: "P2_FAST",
+      params: [{ kind: "bool", value: true }, { kind: "null" }],
+      callback: "OnDone",
+      args: [],
+    });
 
-    await Bun.sleep(80);
-    expect(order).toEqual(["SLOW_1", "FAST_2"]);
+    expect(mgr.unprocessedQueries(handle)).toBe(3);
+
+    await Bun.sleep(100);
+
+    // P2_FAST finishes first; P1_SLOW strictly precedes P1_FAST
+    expect(order[0]).toBe("P2_FAST:[true,null]");
+    expect(order[1]).toBe("P1_SLOW:[1]");
+    expect(order[2]).toBe('P1_FAST:["O\'Brien"]');
     expect(mgr.unprocessedQueries(handle)).toBe(0);
-    expect(events.length).toBe(2);
-
-    // pquery: FAST_2 finishes before SLOW_1 because both execute concurrently
-    order.length = 0;
-    mgr.enqueuePQuery({
-      handleId: handle,
-      amxId: 1,
-      query: "SLOW_1",
-      callback: "OnDone",
-      args: [],
-    });
-    mgr.enqueuePQuery({
-      handleId: handle,
-      amxId: 1,
-      query: "FAST_2",
-      callback: "OnDone",
-      args: [],
-    });
-
-    await Bun.sleep(80);
-    expect(order).toEqual(["FAST_2", "SLOW_1"]);
+    expect(events).toHaveLength(3);
 
     await mgr.close(handle);
   });
 
-  test("emits query_error with PostgreSQL SQLSTATE and updates pg_errno/pg_error", async () => {
+  test("pg_exec runs in parallel and emits error event with PostgreSQL SQLSTATE on failure", async () => {
     const events: AsyncEvent[] = [];
     const factory: BackendFactory = () => ({
       async query(): Promise<readonly ResultSet[]> {
-        const err = Object.assign(
+        throw Object.assign(
           new Error('duplicate key value violates unique constraint "users_pkey"'),
           { code: "23505" },
         );
-        throw err;
       },
       async ping() {},
       async close() {},
@@ -130,10 +130,11 @@ describe("PoolManager", () => {
       optionId: 0,
     });
 
-    mgr.enqueueTQuery({
+    mgr.exec({
       handleId: handle,
       amxId: 7,
-      query: "INSERT INTO users(id) VALUES (1)",
+      sql: "INSERT INTO users(id) VALUES ($1)",
+      params: [{ kind: "int", value: 1 }],
       callback: "OnCreate",
       args: [],
     });
@@ -143,12 +144,12 @@ describe("PoolManager", () => {
     expect(mgr.getSqlState(handle)).toBe("23505");
     expect(mgr.getError(handle)).toContain("duplicate key");
     expect(events).toHaveLength(1);
-    expect(events[0]?.kind).toBe("query_error");
+    expect(events[0]?.kind).toBe("error");
 
     await mgr.close(handle);
   });
 
-  test("connectFile parses pgsql.ini and forwards options", async () => {
+  test("connectFile parses pgsql.ini including tx_timeout_ms", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "samp-pgsql-ini-"));
     try {
       await writeFile(
@@ -162,13 +163,14 @@ describe("PoolManager", () => {
           "database = gtavlc",
           "pool_size = 6",
           "ssl_mode = require",
+          "tx_timeout_ms = 20000",
         ].join("\n"),
       );
 
       let capturedHost = "";
       let capturedPort = 0;
       let capturedPoolSize = 0;
-      let capturedSsl = "";
+      let capturedTxTimeout = 0;
 
       const mgr = new PoolManager({
         logger: createLogger("error"),
@@ -178,7 +180,7 @@ describe("PoolManager", () => {
           capturedHost = cfg.host ?? "";
           capturedPort = cfg.options.port;
           capturedPoolSize = cfg.options.poolSize;
-          capturedSsl = cfg.options.sslMode;
+          capturedTxTimeout = cfg.options.txTimeoutMs;
           return {
             async query() {
               return [];
@@ -195,7 +197,7 @@ describe("PoolManager", () => {
       expect(capturedHost).toBe("10.0.0.5");
       expect(capturedPort).toBe(5433);
       expect(capturedPoolSize).toBe(6);
-      expect(capturedSsl).toBe("require");
+      expect(capturedTxTimeout).toBe(20000);
 
       const opt = mgr.initOptions();
       expect(
@@ -204,7 +206,6 @@ describe("PoolManager", () => {
       expect(
         mgr.setOption(opt, PgOptionType.POOL_SIZE, { kind: "int", value: 999 }),
       ).toBe(false);
-
       expect(parseIniFile('host="db.local"\n;comment\nport=5432')).toEqual({
         host: "db.local",
         port: "5432",
