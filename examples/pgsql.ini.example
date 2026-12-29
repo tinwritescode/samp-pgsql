@@ -1,0 +1,12 @@
+# Example PostgreSQL configuration for pg_connect_file("pgsql.ini")
+hostname = 127.0.0.1
+port = 5432
+username = postgres
+password = secret
+database = samp
+pool_size = 6
+ssl_mode = disable
+application_name = samp-server
+
+# Alternatively, connect with a single PostgreSQL URI:
+# uri = postgres://postgres:secret@127.0.0.1:5432/samp?sslmode=disable

@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  daemon-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        working-directory: daemon
+        run: bun install --frozen-lockfile
+      - name: Typecheck
+        working-directory: daemon
+        run: bun run typecheck
+      - name: Run unit and IPC tests
+        working-directory: daemon
+        run: bun test
+      - name: Compile standalone Linux daemon binary
+        working-directory: daemon
+        run: bun run build:linux-x64
+
+  shim-linux-32bit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install 32-bit multilib toolchain
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib cmake
+      - name: Build 32-bit pgsql.so
+        run: |
+          cmake -S shim -B build-linux32 -DSAMP_BUILD_32BIT=ON
+          cmake --build build-linux32
+          file build-linux32/pgsql.so
+
+  shim-windows-32bit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64 32-bit cross-compiler
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - name: Cross-compile 32-bit pgsql.dll
+        run: |
+          mkdir -p build-win32
+          i686-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -shared \
+            -o build-win32/pgsql.dll shim/src/wire.c shim/src/plugin.c
+          file build-win32/pgsql.dll

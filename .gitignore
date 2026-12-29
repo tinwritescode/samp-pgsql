@@ -1,0 +1,23 @@
+# Dependencies & builds
+node_modules/
+dist/
+build/
+*.so
+*.dll
+*.dylib
+*.o
+*.obj
+*.amx
+samp-pgsql-daemon
+samp-pgsql-daemon.exe
+
+# Runtime & env
+.env
+.env.*
+pgsql.ini
+*.sock
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
