@@ -127,7 +127,7 @@ int main(void) {
       "-o",
       harnessBin,
     ]);
-    expect(cc.exitCode).toBe(0);
+    expect(cc.exitCode, cc.stderr.toString()).toBe(0);
 
     const server = await startDaemonServer({
       socketPath: sockPath,

@@ -10,11 +10,16 @@ import {
 import type { Logger } from "./logger.ts";
 import {
   type AsyncEvent,
+  type BatchId,
   type CallbackArg,
   DEFAULT_CONNECTION_OPTIONS,
   type HandleId,
+  isBatchId,
   isHandleId,
+  isolationLevelToSql,
   isOptionId,
+  isRetryableTxSqlState,
+  isTxId,
   mapOidToFieldType,
   type OptionId,
   type OptionValue,
@@ -26,10 +31,17 @@ import {
   type ResultSet,
   sqlstateToErrno,
   sslModeSchema,
+  type TxId,
 } from "./types.ts";
+
+export interface PinnedTxClient {
+  query(sql: string): Promise<readonly ResultSet[]>;
+  release(destroy?: boolean): void;
+}
 
 export interface QueryBackend {
   query(sql: string): Promise<readonly ResultSet[]>;
+  connect?(): Promise<PinnedTxClient>;
   ping(): Promise<void>;
   close(): Promise<void>;
   stats(): {
@@ -123,22 +135,44 @@ function createPgPoolBackend(
     // Surfaced on next query via pg_errno / OnPgQueryError.
   });
 
+  async function runArrayQuery(
+    executor: {
+      query<R extends unknown[]>(config: {
+        text: string;
+        rowMode: "array";
+        types: { getTypeParser: () => (val: string) => string };
+      }): Promise<QueryArrayResult<R> | QueryArrayResult<R>[]>;
+    },
+    sql: string,
+  ): Promise<readonly ResultSet[]> {
+    const raw = await executor.query<unknown[]>({
+      text: sql,
+      rowMode: "array",
+      types: {
+        getTypeParser: () => (val: string) => val,
+      },
+    });
+    if (Array.isArray(raw)) {
+      return raw.map((item) => normalizePgResult(item));
+    }
+    return [normalizePgResult(raw)];
+  }
+
   return {
     async query(sql: string): Promise<readonly ResultSet[]> {
-      const raw = await pool.query<unknown[]>({
-        text: sql,
-        rowMode: "array",
-        types: {
-          getTypeParser: () => (val: string) => val,
+      return runArrayQuery(pool, sql);
+    },
+    async connect(): Promise<PinnedTxClient> {
+      const client = await pool.connect();
+      let released = false;
+      return {
+        query: (sql: string) => runArrayQuery(client, sql),
+        release(destroy = false) {
+          if (released) return;
+          released = true;
+          client.release(destroy ? new Error("tx rollback failed") : undefined);
         },
-      });
-      // pg returns an array of QueryArrayResult for multi-statement strings.
-      if (Array.isArray(raw)) {
-        return raw.map((item) =>
-          normalizePgResult(item as QueryArrayResult<unknown[]>),
-        );
-      }
-      return [normalizePgResult(raw)];
+      };
     },
     async ping(): Promise<void> {
       const client = await pool.connect();
@@ -219,11 +253,36 @@ interface HandleState {
   closed: boolean;
 }
 
+const SAVEPOINT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
+const DEFAULT_BATCH_RETRY_BACKOFF_MS = 15;
+
+interface TxState {
+  readonly id: TxId;
+  readonly handle: HandleState;
+  readonly client: PinnedTxClient;
+  serialQueue: Promise<void>;
+  active: boolean;
+  watchdog: ReturnType<typeof setTimeout> | null;
+}
+
+interface BatchState {
+  readonly id: BatchId;
+  readonly handleId: HandleId;
+  readonly isolation: number;
+  readonly readOnly: boolean;
+  readonly maxRetries: number;
+  readonly queries: string[];
+}
+
 export class PoolManager {
   private nextHandleId = 1;
   private nextOptionId = 1;
+  private nextTxId = 1;
+  private nextBatchId = 1;
   private readonly handles = new Map<HandleId, HandleState>();
   private readonly options = new Map<OptionId, PgConnectionOptions>();
+  private readonly transactions = new Map<TxId, TxState>();
+  private readonly batches = new Map<BatchId, BatchState>();
   readonly cache = new CacheStore();
   private readonly emitEvent: (event: AsyncEvent) => void;
   private readonly backendFactory: BackendFactory;
@@ -300,6 +359,10 @@ export class PoolManager {
         return true;
       case PgOptionType.APPLICATION_NAME:
         this.options.set(optionId, { ...current, applicationName: strVal });
+        return true;
+      case PgOptionType.TX_TIMEOUT_MS:
+        if (!Number.isInteger(intVal) || intVal < 0) return false;
+        this.options.set(optionId, { ...current, txTimeoutMs: intVal });
         return true;
       default:
         return false;
@@ -458,6 +521,13 @@ export class PoolManager {
     const state = this.getHandle(handleId);
     if (!state) return false;
     state.closed = true;
+
+    // Roll back any open transactions pinned to this handle before closing pool.
+    const openTxIds = [...this.transactions.values()]
+      .filter((tx) => tx.handle.id === state.id)
+      .map((tx) => tx.id);
+    await Promise.all(openTxIds.map((txId) => this.txRollback(txId)));
+
     await state.serialQueue.catch(() => {});
     await state.backend.close();
     this.handles.delete(state.id);
@@ -699,5 +769,541 @@ export class PoolManager {
       });
 
     return true;
+  }
+
+  /* ==================== Interactive Transactions (PgTx) ==================== */
+
+  private async acquirePinnedClient(
+    state: HandleState,
+  ): Promise<PinnedTxClient> {
+    if (state.backend.connect) {
+      return state.backend.connect();
+    }
+    return {
+      query: (sql: string) => state.backend.query(sql),
+      release: () => {},
+    };
+  }
+
+  private buildBeginSql(isolation: number, readOnly: boolean): string {
+    const mode = readOnly ? "READ ONLY" : "READ WRITE";
+    return `BEGIN ISOLATION LEVEL ${isolationLevelToSql(isolation)} ${mode}`;
+  }
+
+  private clearTxWatchdog(tx: TxState): void {
+    if (tx.watchdog !== null) {
+      clearTimeout(tx.watchdog);
+      tx.watchdog = null;
+    }
+  }
+
+  private resetTxWatchdog(tx: TxState): void {
+    this.clearTxWatchdog(tx);
+    const timeoutMs = tx.handle.options.txTimeoutMs;
+    if (timeoutMs <= 0 || !tx.active) return;
+    tx.watchdog = setTimeout(() => {
+      this.logger.warn("pg_tx_timeout_rollback", {
+        txId: tx.id,
+        handleId: tx.handle.id,
+        timeoutMs,
+      });
+      void this.txRollback(tx.id);
+    }, timeoutMs);
+    tx.watchdog.unref?.();
+  }
+
+  private getActiveTx(txId: number): TxState | null {
+    if (!isTxId(txId)) return null;
+    const tx = this.transactions.get(txId);
+    if (!tx || !tx.active) return null;
+    return tx;
+  }
+
+  private async runClientQuery(
+    tx: TxState,
+    sql: string,
+  ): Promise<QueryResultBundle> {
+    const startNs = Bun.nanoseconds();
+    const results = await tx.client.query(sql);
+    const execTimeUs = Math.max(
+      0,
+      Math.floor((Bun.nanoseconds() - startNs) / 1000),
+    );
+    tx.handle.totalQueries += 1;
+    tx.handle.lastError = null;
+    return {
+      query: sql,
+      execTimeUs,
+      results:
+        results.length > 0
+          ? results
+          : [{ fields: [], rows: [], affectedRows: 0, insertId: 0 }],
+    };
+  }
+
+  async beginTx(params: {
+    readonly handleId: number;
+    readonly isolation: number;
+    readonly readOnly: boolean;
+  }): Promise<number> {
+    const state = this.getHandle(params.handleId);
+    if (!state) return 0;
+
+    let client: PinnedTxClient | null = null;
+    try {
+      client = await this.acquirePinnedClient(state);
+      await client.query(this.buildBeginSql(params.isolation, params.readOnly));
+
+      const rawId = this.nextTxId;
+      this.nextTxId += 1;
+      if (!isTxId(rawId)) {
+        throw new Error("tx id space exhausted");
+      }
+
+      const tx: TxState = {
+        id: rawId,
+        handle: state,
+        client,
+        serialQueue: Promise.resolve(),
+        active: true,
+        watchdog: null,
+      };
+      this.transactions.set(rawId, tx);
+      this.resetTxWatchdog(tx);
+      return rawId;
+    } catch (error) {
+      if (client) client.release(true);
+      state.lastError = extractPgError(error);
+      this.logger.warn("pg_tx_begin_failed", {
+        handleId: state.id,
+        sqlstate: state.lastError.sqlstate,
+        error: state.lastError.message,
+      });
+      return 0;
+    }
+  }
+
+  txIsActive(txId: number): boolean {
+    return this.getActiveTx(txId) !== null;
+  }
+
+  async txQuery(params: {
+    readonly txId: number;
+    readonly query: string;
+    readonly useCache: boolean;
+  }): Promise<number> {
+    const tx = this.getActiveTx(params.txId);
+    if (!tx) return 0;
+    this.resetTxWatchdog(tx);
+
+    // Wait for any previously queued async tx_tquery to preserve strict order.
+    await tx.serialQueue.catch(() => {});
+    if (!tx.active) return 0;
+
+    try {
+      const bundle = await this.runClientQuery(tx, params.query);
+      this.resetTxWatchdog(tx);
+      if (!params.useCache) return 0;
+      const cacheId = this.cache.create(bundle, true);
+      this.cache.setActive(cacheId);
+      return cacheId;
+    } catch (error) {
+      tx.handle.lastError = extractPgError(error);
+      this.logger.warn("pg_tx_sync_query_error", {
+        txId: tx.id,
+        sqlstate: tx.handle.lastError.sqlstate,
+        error: tx.handle.lastError.message,
+      });
+      return 0;
+    }
+  }
+
+  txTQuery(params: {
+    readonly txId: number;
+    readonly amxId: number;
+    readonly query: string;
+    readonly callback: string;
+    readonly args: readonly CallbackArg[];
+  }): boolean {
+    const tx = this.getActiveTx(params.txId);
+    if (!tx) return false;
+    tx.handle.unprocessedQueries += 1;
+    this.resetTxWatchdog(tx);
+
+    tx.serialQueue = tx.serialQueue
+      .catch(() => {})
+      .then(async () => {
+        try {
+          if (!tx.active) return;
+          const bundle = await this.runClientQuery(tx, params.query);
+          this.resetTxWatchdog(tx);
+          if (params.callback.length > 0) {
+            const cacheId = this.cache.create(bundle, false);
+            this.emitEvent({
+              kind: "callback",
+              amxId: params.amxId,
+              cacheId,
+              callback: params.callback,
+              args: params.args,
+            });
+          }
+        } catch (error) {
+          const errInfo = extractPgError(error);
+          tx.handle.lastError = errInfo;
+          this.emitEvent({
+            kind: "query_error",
+            amxId: params.amxId,
+            errorCode: errInfo.code,
+            sqlstate: errInfo.sqlstate,
+            error: errInfo.message,
+            callback: params.callback,
+            query: params.query,
+            handleId: tx.handle.id,
+          });
+        } finally {
+          tx.handle.unprocessedQueries = Math.max(
+            0,
+            tx.handle.unprocessedQueries - 1,
+          );
+        }
+      });
+
+    return true;
+  }
+
+  private async runSavepointCommand(
+    txId: number,
+    verb: "SAVEPOINT" | "ROLLBACK TO SAVEPOINT" | "RELEASE SAVEPOINT",
+    name: string,
+  ): Promise<boolean> {
+    const tx = this.getActiveTx(txId);
+    if (!tx) return false;
+    if (!SAVEPOINT_NAME_RE.test(name)) {
+      tx.handle.lastError = {
+        code: 1,
+        sqlstate: "42602",
+        message: `invalid savepoint identifier: ${name}`,
+      };
+      return false;
+    }
+    await tx.serialQueue.catch(() => {});
+    if (!tx.active) return false;
+
+    try {
+      await tx.client.query(`${verb} ${name}`);
+      tx.handle.lastError = null;
+      this.resetTxWatchdog(tx);
+      return true;
+    } catch (error) {
+      tx.handle.lastError = extractPgError(error);
+      return false;
+    }
+  }
+
+  txSavepoint(txId: number, name: string): Promise<boolean> {
+    return this.runSavepointCommand(txId, "SAVEPOINT", name);
+  }
+
+  txRollbackTo(txId: number, name: string): Promise<boolean> {
+    return this.runSavepointCommand(txId, "ROLLBACK TO SAVEPOINT", name);
+  }
+
+  txReleaseSavepoint(txId: number, name: string): Promise<boolean> {
+    return this.runSavepointCommand(txId, "RELEASE SAVEPOINT", name);
+  }
+
+  async txCommit(params: {
+    readonly txId: number;
+    readonly amxId: number;
+    readonly callback: string;
+    readonly args: readonly CallbackArg[];
+  }): Promise<boolean> {
+    const tx = this.getActiveTx(params.txId);
+    if (!tx) return false;
+
+    const finalizeCommit = async (): Promise<boolean> => {
+      if (!tx.active) return false;
+      tx.active = false;
+      this.clearTxWatchdog(tx);
+      this.transactions.delete(tx.id);
+
+      let destroyClient = false;
+      try {
+        const bundle = await this.runClientQuery(tx, "COMMIT");
+        if (params.callback.length > 0) {
+          const cacheId = this.cache.create(bundle, false);
+          this.emitEvent({
+            kind: "callback",
+            amxId: params.amxId,
+            cacheId,
+            callback: params.callback,
+            args: params.args,
+          });
+        }
+        return true;
+      } catch (error) {
+        const errInfo = extractPgError(error);
+        tx.handle.lastError = errInfo;
+        try {
+          await tx.client.query("ROLLBACK");
+        } catch {
+          destroyClient = true;
+        }
+        if (params.callback.length > 0) {
+          this.emitEvent({
+            kind: "query_error",
+            amxId: params.amxId,
+            errorCode: errInfo.code,
+            sqlstate: errInfo.sqlstate,
+            error: errInfo.message,
+            callback: params.callback,
+            query: "COMMIT",
+            handleId: tx.handle.id,
+          });
+        }
+        return false;
+      } finally {
+        tx.client.release(destroyClient);
+      }
+    };
+
+    if (params.callback.length > 0) {
+      tx.handle.unprocessedQueries += 1;
+      tx.serialQueue = tx.serialQueue
+        .catch(() => {})
+        .then(async () => {
+          try {
+            await finalizeCommit();
+          } finally {
+            tx.handle.unprocessedQueries = Math.max(
+              0,
+              tx.handle.unprocessedQueries - 1,
+            );
+          }
+        });
+      return true;
+    }
+
+    await tx.serialQueue.catch(() => {});
+    return finalizeCommit();
+  }
+
+  async txRollback(txId: number): Promise<boolean> {
+    const tx = this.getActiveTx(txId);
+    if (!tx) return false;
+    tx.active = false;
+    this.clearTxWatchdog(tx);
+    this.transactions.delete(tx.id);
+
+    await tx.serialQueue.catch(() => {});
+
+    let destroyClient = false;
+    try {
+      await tx.client.query("ROLLBACK");
+      return true;
+    } catch (error) {
+      destroyClient = true;
+      tx.handle.lastError = extractPgError(error);
+      return false;
+    } finally {
+      tx.client.release(destroyClient);
+    }
+  }
+
+  /* ==================== Atomic Retryable Batch (PgBatch) ==================== */
+
+  batchCreate(params: {
+    readonly handleId: number;
+    readonly isolation: number;
+    readonly readOnly: boolean;
+    readonly maxRetries: number;
+  }): number {
+    const state = this.getHandle(params.handleId);
+    if (!state) return 0;
+
+    const rawId = this.nextBatchId;
+    this.nextBatchId += 1;
+    if (!isBatchId(rawId)) {
+      throw new Error("batch id space exhausted");
+    }
+
+    const clampedRetries = Math.min(Math.max(Math.trunc(params.maxRetries), 1), 10);
+    this.batches.set(rawId, {
+      id: rawId,
+      handleId: state.id,
+      isolation: params.isolation,
+      readOnly: params.readOnly,
+      maxRetries: clampedRetries,
+      queries: [],
+    });
+    return rawId;
+  }
+
+  batchAdd(batchId: number, query: string): number {
+    if (!isBatchId(batchId)) return 0;
+    const batch = this.batches.get(batchId);
+    if (!batch) return 0;
+    batch.queries.push(query);
+    return batch.queries.length;
+  }
+
+  batchDiscard(batchId: number): boolean {
+    if (!isBatchId(batchId)) return false;
+    return this.batches.delete(batchId);
+  }
+
+  private async runBatchAttempts(
+    state: HandleState,
+    batch: BatchState,
+  ): Promise<QueryResultBundle> {
+    const startNs = Bun.nanoseconds();
+    let lastError: unknown;
+
+    for (let attempt = 0; attempt < batch.maxRetries; attempt += 1) {
+      if (attempt > 0) {
+        const backoffMs = DEFAULT_BATCH_RETRY_BACKOFF_MS * 2 ** (attempt - 1);
+        await Bun.sleep(backoffMs);
+      }
+
+      const client = await this.acquirePinnedClient(state);
+      let destroyClient = false;
+      let begun = false;
+      try {
+        await client.query(this.buildBeginSql(batch.isolation, batch.readOnly));
+        begun = true;
+
+        const allResults: ResultSet[] = [];
+        for (const sql of batch.queries) {
+          const res = await client.query(sql);
+          state.totalQueries += 1;
+          if (res.length > 0) {
+            allResults.push(...res);
+          } else {
+            allResults.push({
+              fields: [],
+              rows: [],
+              affectedRows: 0,
+              insertId: 0,
+            });
+          }
+        }
+
+        await client.query("COMMIT");
+        begun = false;
+        state.lastError = null;
+
+        const execTimeUs = Math.max(
+          0,
+          Math.floor((Bun.nanoseconds() - startNs) / 1000),
+        );
+        return {
+          query: batch.queries.join(";\n"),
+          execTimeUs,
+          results:
+            allResults.length > 0
+              ? allResults
+              : [{ fields: [], rows: [], affectedRows: 0, insertId: 0 }],
+        };
+      } catch (error) {
+        if (begun) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            destroyClient = true;
+          }
+        }
+        const errInfo = extractPgError(error);
+        state.lastError = errInfo;
+        lastError = error;
+
+        if (
+          !isRetryableTxSqlState(errInfo.sqlstate) ||
+          attempt + 1 >= batch.maxRetries
+        ) {
+          throw error;
+        }
+
+        this.logger.warn("pg_batch_retry", {
+          handleId: state.id,
+          attempt: attempt + 1,
+          maxRetries: batch.maxRetries,
+          sqlstate: errInfo.sqlstate,
+        });
+      } finally {
+        client.release(destroyClient);
+      }
+    }
+
+    throw lastError;
+  }
+
+  batchExec(params: {
+    readonly batchId: number;
+    readonly amxId: number;
+    readonly callback: string;
+    readonly args: readonly CallbackArg[];
+  }): boolean {
+    if (!isBatchId(params.batchId)) return false;
+    const batch = this.batches.get(params.batchId);
+    if (!batch) return false;
+    const state = this.getHandle(batch.handleId);
+    if (!state) return false;
+
+    this.batches.delete(params.batchId);
+    state.unprocessedQueries += 1;
+
+    void (async () => {
+      try {
+        const bundle = await this.runBatchAttempts(state, batch);
+        if (params.callback.length > 0) {
+          const cacheId = this.cache.create(bundle, false);
+          this.emitEvent({
+            kind: "callback",
+            amxId: params.amxId,
+            cacheId,
+            callback: params.callback,
+            args: params.args,
+          });
+        }
+      } catch (error) {
+        const errInfo = extractPgError(error);
+        state.lastError = errInfo;
+        this.emitEvent({
+          kind: "query_error",
+          amxId: params.amxId,
+          errorCode: errInfo.code,
+          sqlstate: errInfo.sqlstate,
+          error: errInfo.message,
+          callback: params.callback,
+          query: batch.queries.join(";\n"),
+          handleId: state.id,
+        });
+      } finally {
+        state.unprocessedQueries = Math.max(0, state.unprocessedQueries - 1);
+      }
+    })();
+
+    return true;
+  }
+
+  async batchExecSync(batchId: number, useCache: boolean): Promise<number> {
+    if (!isBatchId(batchId)) return 0;
+    const batch = this.batches.get(batchId);
+    if (!batch) return 0;
+    const state = this.getHandle(batch.handleId);
+    if (!state) return 0;
+
+    this.batches.delete(batchId);
+
+    try {
+      const bundle = await this.runBatchAttempts(state, batch);
+      if (!useCache) return 0;
+      const cacheId = this.cache.create(bundle, true);
+      this.cache.setActive(cacheId);
+      return cacheId;
+    } catch (error) {
+      state.lastError = extractPgError(error);
+      return 0;
+    }
   }
 }

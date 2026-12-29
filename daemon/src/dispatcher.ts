@@ -345,6 +345,133 @@ export async function dispatchRequest(
       manager.cache.completeCallback(req.cacheId);
       return { kind: "int", ok: true, value: 1 };
 
+    case "tx_begin": {
+      const txId = await manager.beginTx({
+        handleId: req.handleId,
+        isolation: req.isolation,
+        readOnly: req.readOnly,
+      });
+      return { kind: "int", ok: true, value: txId };
+    }
+
+    case "tx_query": {
+      const cacheId = await manager.txQuery({
+        txId: req.txId,
+        query: req.query,
+        useCache: req.useCache,
+      });
+      return { kind: "int", ok: true, value: cacheId };
+    }
+
+    case "tx_tquery":
+      return {
+        kind: "int",
+        ok: true,
+        value: manager.txTQuery({
+          txId: req.txId,
+          amxId: req.amxId,
+          query: req.query,
+          callback: req.callback,
+          args: req.args,
+        })
+          ? 1
+          : 0,
+      };
+
+    case "tx_commit":
+      return {
+        kind: "int",
+        ok: true,
+        value: (await manager.txCommit({
+          txId: req.txId,
+          amxId: req.amxId,
+          callback: req.callback,
+          args: req.args,
+        }))
+          ? 1
+          : 0,
+      };
+
+    case "tx_rollback":
+      return {
+        kind: "int",
+        ok: true,
+        value: (await manager.txRollback(req.txId)) ? 1 : 0,
+      };
+
+    case "tx_is_active":
+      return {
+        kind: "int",
+        ok: true,
+        value: manager.txIsActive(req.txId) ? 1 : 0,
+      };
+
+    case "tx_savepoint":
+      return {
+        kind: "int",
+        ok: true,
+        value: (await manager.txSavepoint(req.txId, req.name)) ? 1 : 0,
+      };
+
+    case "tx_rollback_to":
+      return {
+        kind: "int",
+        ok: true,
+        value: (await manager.txRollbackTo(req.txId, req.name)) ? 1 : 0,
+      };
+
+    case "tx_release_savepoint":
+      return {
+        kind: "int",
+        ok: true,
+        value: (await manager.txReleaseSavepoint(req.txId, req.name)) ? 1 : 0,
+      };
+
+    case "batch_create":
+      return {
+        kind: "int",
+        ok: true,
+        value: manager.batchCreate({
+          handleId: req.handleId,
+          isolation: req.isolation,
+          readOnly: req.readOnly,
+          maxRetries: req.maxRetries,
+        }),
+      };
+
+    case "batch_add":
+      return {
+        kind: "int",
+        ok: true,
+        value: manager.batchAdd(req.batchId, req.query),
+      };
+
+    case "batch_exec":
+      return {
+        kind: "int",
+        ok: true,
+        value: manager.batchExec({
+          batchId: req.batchId,
+          amxId: req.amxId,
+          callback: req.callback,
+          args: req.args,
+        })
+          ? 1
+          : 0,
+      };
+
+    case "batch_exec_sync": {
+      const cacheId = await manager.batchExecSync(req.batchId, req.useCache);
+      return { kind: "int", ok: true, value: cacheId };
+    }
+
+    case "batch_discard":
+      return {
+        kind: "int",
+        ok: true,
+        value: manager.batchDiscard(req.batchId) ? 1 : 0,
+      };
+
     default: {
       const _exhaustive: never = req;
       return _exhaustive;

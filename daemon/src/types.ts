@@ -3,6 +3,8 @@ import { z } from "zod";
 export type HandleId = number & { readonly __brand: "HandleId" };
 export type OptionId = number & { readonly __brand: "OptionId" };
 export type CacheId = number & { readonly __brand: "CacheId" };
+export type TxId = number & { readonly __brand: "TxId" };
+export type BatchId = number & { readonly __brand: "BatchId" };
 export type AmxId = number & { readonly __brand: "AmxId" };
 
 export function isPositiveInt(value: number): boolean {
@@ -21,6 +23,14 @@ export function isCacheId(value: number): value is CacheId {
   return isPositiveInt(value);
 }
 
+export function isTxId(value: number): value is TxId {
+  return isPositiveInt(value);
+}
+
+export function isBatchId(value: number): value is BatchId {
+  return isPositiveInt(value);
+}
+
 export function isAmxId(value: number): value is AmxId {
   return Number.isInteger(value) && value >= 0 && value <= 0xffffffff;
 }
@@ -35,10 +45,38 @@ export const PgOptionType = {
   IDLE_TIMEOUT_MS: 5,
   STATEMENT_TIMEOUT_MS: 6,
   APPLICATION_NAME: 7,
+  TX_TIMEOUT_MS: 8,
 } as const;
 
 export type PgOptionTypeValue =
   (typeof PgOptionType)[keyof typeof PgOptionType];
+
+/** Matches E_PG_ISOLATION in include/a_pgsql.inc */
+export const PgIsolationLevel = {
+  READ_COMMITTED: 0,
+  REPEATABLE_READ: 1,
+  SERIALIZABLE: 2,
+} as const;
+
+export type PgIsolationLevelValue =
+  (typeof PgIsolationLevel)[keyof typeof PgIsolationLevel];
+
+export function isolationLevelToSql(level: number): string {
+  switch (level) {
+    case PgIsolationLevel.REPEATABLE_READ:
+      return "REPEATABLE READ";
+    case PgIsolationLevel.SERIALIZABLE:
+      return "SERIALIZABLE";
+    default:
+      return "READ COMMITTED";
+  }
+}
+
+/** PostgreSQL SQLSTATE codes that are safe to retry by re-running the transaction. */
+export function isRetryableTxSqlState(sqlstate: string): boolean {
+  const normalized = sqlstate.trim().toUpperCase();
+  return normalized === "40001" || normalized === "40P01";
+}
 
 /** Matches E_PG_FIELD_TYPE in include/a_pgsql.inc */
 export const PgFieldType = {
@@ -93,6 +131,7 @@ export interface PgConnectionOptions {
   readonly connectTimeoutMs: number;
   readonly idleTimeoutMs: number;
   readonly statementTimeoutMs: number;
+  readonly txTimeoutMs: number;
   readonly autoReconnect: boolean;
   readonly applicationName: string;
 }
@@ -104,6 +143,7 @@ export const DEFAULT_CONNECTION_OPTIONS: PgConnectionOptions = {
   connectTimeoutMs: 5_000,
   idleTimeoutMs: 30_000,
   statementTimeoutMs: 10_000,
+  txTimeoutMs: 15_000,
   autoReconnect: true,
   applicationName: "samp-pgsql",
 };

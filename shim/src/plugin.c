@@ -718,6 +718,160 @@ static cell AMX_NATIVE_CALL n_pg_cache_get_query_string(AMX *amx, cell *params) 
     return 1;
 }
 
+/* ==================== Transaction & Batch Natives ==================== */
+
+static cell AMX_NATIVE_CALL n_pg_tx_begin(AMX *amx, cell *params) {
+    (void)amx;
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    wire_write_u32(&w, (uint32_t)params[2]);
+    wire_write_u8(&w, params[3] ? 1 : 0);
+    int32_t tx_id = 0;
+    bool ok = rpc_int(OP_TX_BEGIN, &w, &tx_id, NULL);
+    wire_writer_free(&w);
+    return ok ? tx_id : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_query(AMX *amx, cell *params) {
+    return sync_query_helper(amx, params, OP_TX_QUERY);
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_tquery(AMX *amx, cell *params) {
+    return async_query_helper(amx, params, OP_TX_TQUERY);
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_commit(AMX *amx, cell *params) {
+    char *cb = amx_read_string(amx, params[2]);
+    char *fmt = amx_read_string(amx, params[3]);
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    wire_write_u32(&w, find_amx_id(amx));
+    wire_write_str(&w, cb);
+    write_callback_args(amx, params, 4, fmt, &w);
+    free(cb);
+    free(fmt);
+    int32_t res = 0;
+    bool ok = rpc_int(OP_TX_COMMIT, &w, &res, NULL);
+    wire_writer_free(&w);
+    return ok ? res : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_rollback(AMX *amx, cell *params) {
+    (void)amx;
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    int32_t res = 0;
+    bool ok = rpc_int(OP_TX_ROLLBACK, &w, &res, NULL);
+    wire_writer_free(&w);
+    return ok ? res : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_is_active(AMX *amx, cell *params) {
+    (void)amx;
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    int32_t res = 0;
+    bool ok = rpc_int(OP_TX_IS_ACTIVE, &w, &res, NULL);
+    wire_writer_free(&w);
+    return ok ? res : 0;
+}
+
+static cell tx_savepoint_helper(AMX *amx, cell *params, uint8_t op) {
+    char *name = amx_read_string(amx, params[2]);
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    wire_write_str(&w, name);
+    free(name);
+    int32_t res = 0;
+    bool ok = rpc_int(op, &w, &res, NULL);
+    wire_writer_free(&w);
+    return ok ? res : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_savepoint(AMX *amx, cell *params) {
+    return tx_savepoint_helper(amx, params, OP_TX_SAVEPOINT);
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_rollback_to(AMX *amx, cell *params) {
+    return tx_savepoint_helper(amx, params, OP_TX_ROLLBACK_TO);
+}
+
+static cell AMX_NATIVE_CALL n_pg_tx_release_savepoint(AMX *amx, cell *params) {
+    return tx_savepoint_helper(amx, params, OP_TX_RELEASE_SAVEPOINT);
+}
+
+static cell AMX_NATIVE_CALL n_pg_batch_create(AMX *amx, cell *params) {
+    (void)amx;
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    wire_write_u32(&w, (uint32_t)params[2]);
+    wire_write_u8(&w, params[3] ? 1 : 0);
+    wire_write_u32(&w, (uint32_t)params[4]);
+    int32_t batch_id = 0;
+    bool ok = rpc_int(OP_BATCH_CREATE, &w, &batch_id, NULL);
+    wire_writer_free(&w);
+    return ok ? batch_id : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_batch_add(AMX *amx, cell *params) {
+    char *query = amx_read_string(amx, params[2]);
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    wire_write_str(&w, query);
+    free(query);
+    int32_t count = 0;
+    bool ok = rpc_int(OP_BATCH_ADD, &w, &count, NULL);
+    wire_writer_free(&w);
+    return ok ? count : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_batch_exec(AMX *amx, cell *params) {
+    char *cb = amx_read_string(amx, params[2]);
+    char *fmt = amx_read_string(amx, params[3]);
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    wire_write_u32(&w, find_amx_id(amx));
+    wire_write_str(&w, cb);
+    write_callback_args(amx, params, 4, fmt, &w);
+    free(cb);
+    free(fmt);
+    int32_t res = 0;
+    bool ok = rpc_int(OP_BATCH_EXEC, &w, &res, NULL);
+    wire_writer_free(&w);
+    return ok ? res : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_batch_exec_sync(AMX *amx, cell *params) {
+    (void)amx;
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    wire_write_u8(&w, params[2] ? 1 : 0);
+    int32_t cache_id = 0;
+    bool ok = rpc_int(OP_BATCH_EXEC_SYNC, &w, &cache_id, NULL);
+    wire_writer_free(&w);
+    return ok ? cache_id : 0;
+}
+
+static cell AMX_NATIVE_CALL n_pg_batch_discard(AMX *amx, cell *params) {
+    (void)amx;
+    WireWriter w;
+    wire_writer_init(&w);
+    wire_write_u32(&w, (uint32_t)params[1]);
+    int32_t res = 0;
+    bool ok = rpc_int(OP_BATCH_DISCARD, &w, &res, NULL);
+    wire_writer_free(&w);
+    return ok ? res : 0;
+}
+
 /* ==================== Async Event Dispatch (ProcessTick) ==================== */
 
 typedef struct {
@@ -873,6 +1027,20 @@ static const AMX_NATIVE_INFO g_natives[] = {
     { "pg_cache_insert_id", n_pg_cache_insert_id },
     { "pg_cache_get_query_exec_time", n_pg_cache_get_exec_time },
     { "pg_cache_get_query_string", n_pg_cache_get_query_string },
+    { "pg_tx_begin", n_pg_tx_begin },
+    { "pg_tx_query", n_pg_tx_query },
+    { "pg_tx_tquery", n_pg_tx_tquery },
+    { "pg_tx_commit", n_pg_tx_commit },
+    { "pg_tx_rollback", n_pg_tx_rollback },
+    { "pg_tx_is_active", n_pg_tx_is_active },
+    { "pg_tx_savepoint", n_pg_tx_savepoint },
+    { "pg_tx_rollback_to", n_pg_tx_rollback_to },
+    { "pg_tx_release_savepoint", n_pg_tx_release_savepoint },
+    { "pg_batch_create", n_pg_batch_create },
+    { "pg_batch_add", n_pg_batch_add },
+    { "pg_batch_exec", n_pg_batch_exec },
+    { "pg_batch_exec_sync", n_pg_batch_exec_sync },
+    { "pg_batch_discard", n_pg_batch_discard },
     { NULL, NULL }
 };
 

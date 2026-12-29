@@ -34,6 +34,21 @@ A **PostgreSQL** plugin for **SA-MP** and **open.mp**, modeled after [pBlueG/SA-
 | `cache_num_rows` / `cache_get_value_*` | `pg_cache_num_rows` / `pg_cache_get_value_*` | Same overload macros for index & column name |
 | `cache_insert_id` | `pg_cache_insert_id` | Automatically extracts the returned integer ID from `INSERT ... RETURNING id` |
 | `OnQueryError` | `OnPgQueryError` | Includes PostgreSQL 5-char `sqlstate[]` (e.g. `"23505"`) |
+| *(manual `BEGIN`/`COMMIT`)* | `pg_tx_begin` / `pg_tx_savepoint` / `pg_tx_commit` / `pg_tx_rollback` | Pinned `PoolClient` per transaction + idle-in-tx auto-rollback (`PG_TX_TIMEOUT_MS`) |
+| *(N/A)* | `pg_batch_create` / `pg_batch_add` / `pg_batch_exec` | Atomic multi-statement transaction with automatic retry on deadlock (`40P01`) & serialization failure (`40001`) |
+
+## Transactions
+
+Two transaction styles are supported out of the box (see [`examples/transactions.pwn`](examples/transactions.pwn)):
+
+1. **Atomic Retryable Batch (`PgBatch`)** — recommended for economy transfers & multi-step writes:
+   - Automatically wraps all added statements in `BEGIN ISOLATION LEVEL ...` / `COMMIT` on a dedicated `PoolClient`.
+   - Automatically rolls back and retries with exponential backoff on PostgreSQL deadlock (`40P01`) and serialization failure (`40001`).
+   - Returns all statement outputs in one multi-result `PgCache` (`pg_cache_set_result(i)`).
+2. **Interactive Pinned Transaction (`PgTx`)** — for branching logic in Pawn:
+   - Pins a dedicated `PoolClient` until `pg_tx_commit` or `pg_tx_rollback`.
+   - Supports `pg_tx_savepoint`, `pg_tx_rollback_to`, `pg_tx_release_savepoint` (essential in PostgreSQL to recover from an error inside a transaction).
+   - Auto-rolls back and releases the connection if forgotten past `PG_TX_TIMEOUT_MS` (default `15000` ms).
 
 ## Quick Start
 

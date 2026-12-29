@@ -20,7 +20,15 @@ enum E_PG_OPTION
 	PG_CONNECT_TIMEOUT_MS = 4,
 	PG_IDLE_TIMEOUT_MS = 5,
 	PG_STATEMENT_TIMEOUT_MS = 6,
-	PG_APPLICATION_NAME = 7
+	PG_APPLICATION_NAME = 7,
+	PG_TX_TIMEOUT_MS = 8
+};
+
+enum E_PG_ISOLATION
+{
+	PG_ISO_READ_COMMITTED = 0,
+	PG_ISO_REPEATABLE_READ = 1,
+	PG_ISO_SERIALIZABLE = 2
 };
 
 enum E_PG_FIELD_TYPE
@@ -59,6 +67,8 @@ enum E_PG_EXECTIME_UNIT
 #define PG_INVALID_HANDLE Pg:0
 #define PG_INVALID_CACHE PgCache:0
 #define PG_INVALID_OPT PgOpt:0
+#define PG_INVALID_TX PgTx:0
+#define PG_INVALID_BATCH PgBatch:0
 
 
 // Connection & Options
@@ -91,6 +101,26 @@ native pg_pquery(Pg:handle, const query[], const callback[] = "", const format[]
 native PgCache:pg_query(Pg:handle, const query[], bool:use_cache = true);
 native pg_tquery_file(Pg:handle, const file_path[], const callback[] = "", const format[] = "", {Pg, Float, _}:...);
 native PgCache:pg_query_file(Pg:handle, const file_path[], bool:use_cache = false);
+
+
+// Interactive Transactions (pinned PoolClient + Savepoints + idle-tx auto-rollback)
+native PgTx:pg_tx_begin(Pg:handle = PG_DEFAULT_HANDLE, E_PG_ISOLATION:isolation = PG_ISO_READ_COMMITTED, bool:read_only = false);
+native PgCache:pg_tx_query(PgTx:tx, const query[], bool:use_cache = true);
+native pg_tx_tquery(PgTx:tx, const query[], const callback[] = "", const format[] = "", {Pg, PgTx, Float, _}:...);
+native pg_tx_commit(PgTx:tx, const callback[] = "", const format[] = "", {Pg, PgTx, Float, _}:...);
+native pg_tx_rollback(PgTx:tx);
+native bool:pg_tx_is_active(PgTx:tx);
+native pg_tx_savepoint(PgTx:tx, const name[]);
+native pg_tx_rollback_to(PgTx:tx, const name[]);
+native pg_tx_release_savepoint(PgTx:tx, const name[]);
+
+
+// Atomic Retryable Batch Transactions (auto-retries deadlock 40P01 & serialization 40001)
+native PgBatch:pg_batch_create(Pg:handle = PG_DEFAULT_HANDLE, E_PG_ISOLATION:isolation = PG_ISO_READ_COMMITTED, bool:read_only = false, max_retries = 3);
+native pg_batch_add(PgBatch:batch, const query[]);
+native pg_batch_exec(PgBatch:batch, const callback[] = "", const format[] = "", {Pg, PgBatch, Float, _}:...);
+native PgCache:pg_batch_exec_sync(PgBatch:batch, bool:use_cache = true);
+native pg_batch_discard(PgBatch:batch);
 
 
 // Cache functions

@@ -56,6 +56,24 @@ export const Opcode = {
   CACHE_GET_QUERY_STRING: 0x47,
   CACHE_COMPLETE_CALLBACK: 0x48,
 
+  // Transactions (pinned PoolClient + Savepoints)
+  TX_BEGIN: 0x50,
+  TX_QUERY: 0x51,
+  TX_TQUERY: 0x52,
+  TX_COMMIT: 0x53,
+  TX_ROLLBACK: 0x54,
+  TX_IS_ACTIVE: 0x55,
+  TX_SAVEPOINT: 0x56,
+  TX_ROLLBACK_TO: 0x57,
+  TX_RELEASE_SAVEPOINT: 0x58,
+
+  // Atomic retryable batch transactions
+  BATCH_CREATE: 0x60,
+  BATCH_ADD: 0x61,
+  BATCH_EXEC: 0x62,
+  BATCH_EXEC_SYNC: 0x63,
+  BATCH_DISCARD: 0x64,
+
   // Responses
   RES_INT: 0x80,
   RES_FLOAT: 0x81,
@@ -210,7 +228,76 @@ export type WireRequest =
   | { readonly kind: "cache_insert_id" }
   | { readonly kind: "cache_get_exec_time"; readonly unit: number }
   | { readonly kind: "cache_get_query_string" }
-  | { readonly kind: "cache_complete_callback"; readonly cacheId: number };
+  | { readonly kind: "cache_complete_callback"; readonly cacheId: number }
+  | {
+      readonly kind: "tx_begin";
+      readonly handleId: number;
+      readonly isolation: number;
+      readonly readOnly: boolean;
+    }
+  | {
+      readonly kind: "tx_query";
+      readonly txId: number;
+      readonly query: string;
+      readonly useCache: boolean;
+    }
+  | {
+      readonly kind: "tx_tquery";
+      readonly txId: number;
+      readonly amxId: number;
+      readonly query: string;
+      readonly callback: string;
+      readonly args: readonly CallbackArg[];
+    }
+  | {
+      readonly kind: "tx_commit";
+      readonly txId: number;
+      readonly amxId: number;
+      readonly callback: string;
+      readonly args: readonly CallbackArg[];
+    }
+  | { readonly kind: "tx_rollback"; readonly txId: number }
+  | { readonly kind: "tx_is_active"; readonly txId: number }
+  | {
+      readonly kind: "tx_savepoint";
+      readonly txId: number;
+      readonly name: string;
+    }
+  | {
+      readonly kind: "tx_rollback_to";
+      readonly txId: number;
+      readonly name: string;
+    }
+  | {
+      readonly kind: "tx_release_savepoint";
+      readonly txId: number;
+      readonly name: string;
+    }
+  | {
+      readonly kind: "batch_create";
+      readonly handleId: number;
+      readonly isolation: number;
+      readonly readOnly: boolean;
+      readonly maxRetries: number;
+    }
+  | {
+      readonly kind: "batch_add";
+      readonly batchId: number;
+      readonly query: string;
+    }
+  | {
+      readonly kind: "batch_exec";
+      readonly batchId: number;
+      readonly amxId: number;
+      readonly callback: string;
+      readonly args: readonly CallbackArg[];
+    }
+  | {
+      readonly kind: "batch_exec_sync";
+      readonly batchId: number;
+      readonly useCache: boolean;
+    }
+  | { readonly kind: "batch_discard"; readonly batchId: number };
 
 export type WireResponse =
   | { readonly kind: "int"; readonly ok: boolean; readonly value: number }
@@ -676,6 +763,131 @@ export function decodeRequestPayload(payload: Buffer): DecodedRequestFrame {
       return {
         requestId,
         request: { kind: "cache_complete_callback", cacheId: r.readU32() },
+      };
+    case Opcode.TX_BEGIN:
+      return {
+        requestId,
+        request: {
+          kind: "tx_begin",
+          handleId: r.readU32(),
+          isolation: r.readU32(),
+          readOnly: r.readU8() !== 0,
+        },
+      };
+    case Opcode.TX_QUERY:
+      return {
+        requestId,
+        request: {
+          kind: "tx_query",
+          txId: r.readU32(),
+          query: r.readString(),
+          useCache: r.readU8() !== 0,
+        },
+      };
+    case Opcode.TX_TQUERY:
+      return {
+        requestId,
+        request: {
+          kind: "tx_tquery",
+          txId: r.readU32(),
+          amxId: r.readU32(),
+          query: r.readString(),
+          callback: r.readString(),
+          args: r.readArgs(),
+        },
+      };
+    case Opcode.TX_COMMIT:
+      return {
+        requestId,
+        request: {
+          kind: "tx_commit",
+          txId: r.readU32(),
+          amxId: r.readU32(),
+          callback: r.readString(),
+          args: r.readArgs(),
+        },
+      };
+    case Opcode.TX_ROLLBACK:
+      return {
+        requestId,
+        request: { kind: "tx_rollback", txId: r.readU32() },
+      };
+    case Opcode.TX_IS_ACTIVE:
+      return {
+        requestId,
+        request: { kind: "tx_is_active", txId: r.readU32() },
+      };
+    case Opcode.TX_SAVEPOINT:
+      return {
+        requestId,
+        request: {
+          kind: "tx_savepoint",
+          txId: r.readU32(),
+          name: r.readString(),
+        },
+      };
+    case Opcode.TX_ROLLBACK_TO:
+      return {
+        requestId,
+        request: {
+          kind: "tx_rollback_to",
+          txId: r.readU32(),
+          name: r.readString(),
+        },
+      };
+    case Opcode.TX_RELEASE_SAVEPOINT:
+      return {
+        requestId,
+        request: {
+          kind: "tx_release_savepoint",
+          txId: r.readU32(),
+          name: r.readString(),
+        },
+      };
+    case Opcode.BATCH_CREATE:
+      return {
+        requestId,
+        request: {
+          kind: "batch_create",
+          handleId: r.readU32(),
+          isolation: r.readU32(),
+          readOnly: r.readU8() !== 0,
+          maxRetries: r.readU32(),
+        },
+      };
+    case Opcode.BATCH_ADD:
+      return {
+        requestId,
+        request: {
+          kind: "batch_add",
+          batchId: r.readU32(),
+          query: r.readString(),
+        },
+      };
+    case Opcode.BATCH_EXEC:
+      return {
+        requestId,
+        request: {
+          kind: "batch_exec",
+          batchId: r.readU32(),
+          amxId: r.readU32(),
+          callback: r.readString(),
+          args: r.readArgs(),
+        },
+      };
+    case Opcode.BATCH_EXEC_SYNC:
+      return {
+        requestId,
+        request: {
+          kind: "batch_exec_sync",
+          batchId: r.readU32(),
+          useCache: r.readU8() !== 0,
+        },
+      };
+    case Opcode.BATCH_DISCARD:
+      return {
+        requestId,
+        request: { kind: "batch_discard", batchId: r.readU32() },
       };
     default:
       throw new Error(`unknown request opcode: 0x${opcode.toString(16)}`);

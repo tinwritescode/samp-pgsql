@@ -1,3 +1,7 @@
+#if !defined(_WIN32) && !defined(WIN32)
+  #define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "wire.h"
 
 #include <stdio.h>
@@ -15,6 +19,7 @@
   #include <signal.h>
   #include <sys/socket.h>
   #include <sys/un.h>
+  #include <time.h>
   #include <unistd.h>
   typedef int ipc_fd_t;
   #define IPC_INVALID_FD (-1)
@@ -290,7 +295,10 @@ static void sleep_ms(unsigned int ms) {
 #if defined(_WIN32) || defined(WIN32)
     Sleep(ms);
 #else
-    usleep(ms * 1000u);
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000u);
+    ts.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    nanosleep(&ts, NULL);
 #endif
 }
 
